@@ -1,0 +1,26 @@
+# Environment variables — never commit
+.env
+
+# Python virtual environment
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# ChromaDB data — generated at runtime
+chroma_db/
+
+# Uploaded project files — generated at runtime
+uploads/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
