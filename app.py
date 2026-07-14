@@ -1,5 +1,7 @@
 import os
+import re
 import tempfile
+from pathlib import Path
 
 import streamlit as st
 
@@ -21,6 +23,68 @@ st.set_page_config(
 )
 
 ensure_dirs(UPLOAD_FOLDER)
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+EXT_TO_LANG = {
+    ".py": "python", ".java": "java", ".cpp": "cpp",
+    ".c": "c", ".js": "javascript", ".ts": "typescript",
+    ".html": "html", ".css": "css", ".md": "markdown",
+}
+
+LANG_NAMES = {
+    "python": "Python", "java": "Java", "cpp": "C++",
+    "c": "C", "javascript": "JavaScript", "typescript": "TypeScript",
+    "html": "HTML", "css": "CSS", "markdown": "Markdown",
+}
+
+SUPPORTED_EXTENSIONS = list(EXT_TO_LANG.keys())
+
+
+def _detect_lang_from_code(code: str) -> str:
+    """Detect language from code content."""
+    if re.search(r'\bpublic\s+class\s+\w+|\bSystem\.out\.print|\bimport\s+java\.', code):
+        return "java"
+    if re.search(r'#include\s*[<"]', code):
+        return "cpp" if re.search(r'iostream|vector|namespace\s+std', code) else "c"
+    if re.search(r'\bconsole\.log\b|\bconst\s+\w+\s*=|\blet\s+\w+\s*=|\bfunction\s+\w+', code):
+        return "javascript"
+    if re.search(r':\s*(string|number|boolean|any)\b', code):
+        return "typescript"
+    if re.search(r'\bdef\s+\w+\s*\(|\bimport\s+\w+|\bprint\s*\(|\bclass\s+\w+:', code):
+        return "python"
+    return ""
+
+
+def _validate_snippet(filename: str, code: str):
+    """
+    Validate that the filename extension matches the pasted code language.
+    Returns (is_valid: bool, error_message: str).
+    """
+    ext = Path(filename).suffix.lower()
+
+    if not ext:
+        return False, "Filename must have an extension — e.g. `main.py`, `Sort.java`, `app.js`"
+
+    if ext not in EXT_TO_LANG:
+        supported = "  ".join(SUPPORTED_EXTENSIONS)
+        return False, f"`{ext}` is not a supported extension. Supported: {supported}"
+
+    detected = _detect_lang_from_code(code)
+    expected = EXT_TO_LANG[ext]
+
+    if detected and detected != expected:
+        return False, (
+            f"Language mismatch: filename `{filename}` expects "
+            f"**{LANG_NAMES.get(expected, expected)}** code, "
+            f"but the pasted code looks like **{LANG_NAMES.get(detected, detected)}**.\n\n"
+            f"Either rename the file to match the language "
+            f"(e.g. `Main.java` for Java) or paste the correct language code."
+        )
+
+    return True, ""
+
 
 # ---------------------------------------------------------------------------
 # Session state defaults
@@ -108,36 +172,45 @@ with st.sidebar:
                     st.error(f"Error during indexing: {e}")
 
     else:
-        snippet_filename = st.text_input("Filename (e.g. main.py)", value="snippet.py")
+        snippet_filename = st.text_input(
+            "Filename — must match the language (e.g. main.py, Sort.java, app.js)",
+            value="snippet.py",
+        )
         snippet_content = st.text_area("Paste your code here", height=200)
 
         if st.button("🔍 Index & Review", use_container_width=True):
             if not snippet_content.strip():
                 st.warning("Please paste some code first.")
+            elif not snippet_filename.strip():
+                st.warning("Please enter a filename with the correct extension.")
             else:
-                with st.spinner("Indexing snippet…"):
-                    try:
-                        docs = load_single_file(snippet_content, snippet_filename)
-                        chunks = split_documents(docs)
-                        vs = build_vectorstore(
-                            chunks,
-                            existing_client=st.session_state.vectorstore,
-                        )
-                        st.session_state.vectorstore = vs
-                        st.session_state.retriever = get_retriever(vs)
-                        st.session_state.file_count = 1
-                        st.session_state.chat_history = []
-                        st.session_state.snippet_code = snippet_content
-                        st.session_state.snippet_filename = snippet_filename
-                        st.session_state.auto_review = True
-                        st.session_state.auto_review_result = None
-                        st.session_state.zip_docs = []
-                        st.session_state.zip_review_results = []
-                        st.session_state.zip_review_done = False
-                        st.session_state.run_zip_review = False
-                        st.success(f"✅ Indexed snippet → **{len(chunks)} chunks**")
-                    except Exception as e:
-                        st.error(f"Error during indexing: {e}")
+                valid, msg = _validate_snippet(snippet_filename, snippet_content)
+                if not valid:
+                    st.error(f"❌ {msg}")
+                else:
+                    with st.spinner("Indexing snippet…"):
+                        try:
+                            docs = load_single_file(snippet_content, snippet_filename)
+                            chunks = split_documents(docs)
+                            vs = build_vectorstore(
+                                chunks,
+                                existing_client=st.session_state.vectorstore,
+                            )
+                            st.session_state.vectorstore = vs
+                            st.session_state.retriever = get_retriever(vs)
+                            st.session_state.file_count = 1
+                            st.session_state.chat_history = []
+                            st.session_state.snippet_code = snippet_content
+                            st.session_state.snippet_filename = snippet_filename
+                            st.session_state.auto_review = True
+                            st.session_state.auto_review_result = None
+                            st.session_state.zip_docs = []
+                            st.session_state.zip_review_results = []
+                            st.session_state.zip_review_done = False
+                            st.session_state.run_zip_review = False
+                            st.success(f"✅ Indexed snippet → **{len(chunks)} chunks**")
+                        except Exception as e:
+                            st.error(f"Error during indexing: {e}")
 
     st.divider()
 

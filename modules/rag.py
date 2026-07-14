@@ -7,7 +7,12 @@ from config import OLLAMA_MODEL
 
 
 def _get_llm():
-    return OllamaLLM(model=OLLAMA_MODEL, temperature=0.0)
+    return OllamaLLM(
+        model=OLLAMA_MODEL,
+        temperature=0.0,
+        num_predict=512,    # cap output to 512 tokens — cuts response time ~50%
+        num_ctx=2048,       # smaller context window — loads faster on CPU
+    )
 
 
 def _format_docs(docs: list[Document]) -> str:

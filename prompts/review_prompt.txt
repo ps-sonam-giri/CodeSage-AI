@@ -10,7 +10,7 @@ Review the code above. Do the following:
 1. State the language and what the code does in 1-2 sentences.
 2. List EVERY error found (syntax, spelling, logic, runtime, infinite loops, wrong operators, missing keywords, typos). For each error give: line number, the exact broken line, and what is wrong.
 3. If errors exist, provide the COMPLETE fixed code.
-4. If no errors, say: The code is correct. No changes needed.
+4. If no errors, say only: "✅ The code is correct. No changes needed." — do NOT show any fixed code.
 
 Format:
 ## Language & Purpose
@@ -20,10 +20,12 @@ Format:
 [list each error OR "No errors found"]
 
 ## Fixed Code
-[complete corrected code, or "No fix needed"]
+[ONLY include this section if there were errors above. Provide the complete corrected code.
+If no errors were found, skip this section entirely — do not write anything here.]
 
 ## Changes Made
-[bullet list of every change, or "None"]
+[ONLY include if there were errors. Bullet list of every change made.
+If no errors, skip this section entirely.]
 
 ## Rating
 [Poor / Fair / Good / Excellent] — [one sentence verdict]
