@@ -1,4 +1,4 @@
-OLLAMA_MODEL = "llama3.2"
+OLLAMA_MODEL = "qwen2.5-coder:1.5b"
 
 EMBEDDING_MODEL = "nomic-embed-text"
 

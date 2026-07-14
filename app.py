@@ -41,15 +41,14 @@ if "auto_review" not in st.session_state:
     st.session_state.auto_review = False
 if "auto_review_result" not in st.session_state:
     st.session_state.auto_review_result = None
-# ZIP file-wise review
 if "zip_docs" not in st.session_state:
-    st.session_state.zip_docs = []          # raw docs from ZIP (one per file)
+    st.session_state.zip_docs = []
 if "zip_review_results" not in st.session_state:
-    st.session_state.zip_review_results = []  # list of per-file review dicts
+    st.session_state.zip_review_results = []
 if "zip_review_done" not in st.session_state:
     st.session_state.zip_review_done = False
 if "run_zip_review" not in st.session_state:
-    st.session_state.run_zip_review = False  # trigger flag
+    st.session_state.run_zip_review = False
 
 # ---------------------------------------------------------------------------
 # Sidebar
@@ -98,7 +97,6 @@ with st.sidebar:
                         st.session_state.snippet_code = ""
                         st.session_state.auto_review = False
                         st.session_state.auto_review_result = None
-                        # Store docs and trigger file-wise review
                         st.session_state.zip_docs = docs
                         st.session_state.zip_review_results = []
                         st.session_state.zip_review_done = False
@@ -130,7 +128,7 @@ with st.sidebar:
                         st.session_state.file_count = 1
                         st.session_state.chat_history = []
                         st.session_state.snippet_code = snippet_content
-                        st.session_state.snippet_filename = snippet_filename  # save filename
+                        st.session_state.snippet_filename = snippet_filename
                         st.session_state.auto_review = True
                         st.session_state.auto_review_result = None
                         st.session_state.zip_docs = []
@@ -183,7 +181,6 @@ if not st.session_state.retriever:
     )
     st.stop()
 
-# Tabs
 tab_review, tab_fix, tab_ask = st.tabs(
     ["🔎 Review Code", "🛠️ Fix Code", "💬 Ask About Code"]
 )
@@ -196,7 +193,7 @@ with tab_review:
 
     # ── Auto file-wise review after ZIP upload ──────────────────────────────
     if st.session_state.run_zip_review and st.session_state.zip_docs:
-        st.session_state.run_zip_review = False  # clear flag
+        st.session_state.run_zip_review = False
         docs = st.session_state.zip_docs
         total = len(docs)
         results = []
@@ -216,19 +213,14 @@ with tab_review:
                 results.append({
                     "filename": filename,
                     "result": res["result"],
-                    "source_documents": res.get("source_documents", []),
-                    "static_analysis": res.get("static_analysis"),
                     "error": None,
                 })
             except Exception as e:
                 results.append({
                     "filename": filename,
                     "result": "",
-                    "source_documents": [],
-                    "static_analysis": None,
                     "error": str(e),
                 })
-
             progress_bar.progress((i + 1) / total, text=f"Reviewed {i+1}/{total} files")
 
         status_text.empty()
@@ -240,25 +232,18 @@ with tab_review:
     if st.session_state.zip_review_done and st.session_state.zip_review_results:
         results = st.session_state.zip_review_results
         total = len(results)
-        errors = sum(1 for r in results if r["error"])
+        failed = sum(1 for r in results if r["error"])
 
         st.markdown(f"### 📁 Project Review — {total} file(s) analysed")
-        if errors:
-            st.warning(f"{errors} file(s) could not be reviewed due to errors.")
+        if failed:
+            st.warning(f"{failed} file(s) could not be reviewed.")
 
         for r in results:
-            sa = r.get("static_analysis")
-            has_real_errors = sa["has_errors"] if sa else False
-            icon = "❌" if r["error"] else ("⚠️" if has_real_errors else "✅")
+            icon = "❌" if r["error"] else "📄"
             with st.expander(f"{icon} {r['filename']}", expanded=False):
                 if r["error"]:
                     st.error(f"Review failed: {r['error']}")
                 else:
-                    if sa:
-                        if sa["has_errors"]:
-                            st.error(f"🔬 Static analysis: {len(sa['errors'])} real error(s) found")
-                        else:
-                            st.success("🔬 Static analysis: No errors — code is correct")
                     st.markdown(r["result"])
 
         st.divider()
@@ -271,7 +256,7 @@ with tab_review:
                 result = review_code(
                     st.session_state.retriever,
                     st.session_state.snippet_code,
-                    filename=st.session_state.get("snippet_filename", "snippet.py"),
+                    filename=st.session_state.snippet_filename,
                 )
                 st.session_state.auto_review_result = result
             except Exception as e:
@@ -282,12 +267,6 @@ with tab_review:
         if "error" in res:
             st.error(f"Review failed: {res['error']}")
         else:
-            sa = res.get("static_analysis")
-            if sa:
-                if sa["has_errors"]:
-                    st.error(f"🔬 Static analysis: {len(sa['errors'])} real error(s) found")
-                else:
-                    st.success("🔬 Static analysis: No errors — code is correct")
             st.markdown("### 📋 Review")
             st.markdown(res["result"])
         st.divider()
@@ -310,14 +289,8 @@ with tab_review:
                     result = review_code(
                         st.session_state.retriever,
                         review_input,
-                        filename=st.session_state.get("snippet_filename", "snippet.py"),
+                        filename=st.session_state.snippet_filename,
                     )
-                    sa = result.get("static_analysis")
-                    if sa:
-                        if sa["has_errors"]:
-                            st.error(f"🔬 Static analysis: {len(sa['errors'])} real error(s) found")
-                        else:
-                            st.success("🔬 Static analysis: No errors — code is correct")
                     st.markdown("### 📋 Review")
                     st.markdown(result["result"])
                 except Exception as e:
@@ -351,11 +324,14 @@ with tab_fix:
         else:
             with st.spinner("Generating fix…"):
                 try:
-                    result = fix_code(st.session_state.retriever, fix_input, issue_desc)
+                    result = fix_code(
+                        st.session_state.retriever,
+                        fix_input,
+                        issue_desc,
+                        filename=st.session_state.snippet_filename,
+                    )
                     st.markdown("### ✅ Fixed Code")
                     st.markdown(result["result"])
-                    with st.expander("📎 Source references"):
-                        st.markdown(format_source_docs(result.get("source_documents", [])))
                 except Exception as e:
                     st.error(f"Fix failed: {e}")
 
