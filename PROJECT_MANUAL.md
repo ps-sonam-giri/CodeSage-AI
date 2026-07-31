@@ -17,6 +17,7 @@
 11. [Supported Languages](#11-supported-languages)
 12. [Troubleshooting](#12-troubleshooting)
 13. [Tech Stack](#13-tech-stack)
+14. [Evaluation Matrix](#14-evaluation-matrix)
 
 ---
 
@@ -68,6 +69,8 @@ CodeSage-AI/
 ├── requirements.txt              # Python package dependencies
 ├── README.md                     # GitHub readme
 ├── PROJECT_MANUAL.md             # This file — full project manual
+├── benchmark.py                  # Quick latency + keyword smoke-test
+├── evaluate.py                   # Full 20-metric evaluation runner
 ├── .gitignore                    # Files excluded from git
 │
 ├── modules/                      # Core backend logic
@@ -84,6 +87,9 @@ CodeSage-AI/
 │   ├── review_prompt.txt         # Prompt for code review + fix
 │   ├── fix_prompt.txt            # Prompt for dedicated code fixing
 │   └── qa_prompt.txt             # Prompt for Q&A about code
+│
+├── tests/                        # Evaluation dataset
+│   └── eval_cases.py             # Buggy, correct, RAG, and error-injection cases
 │
 ├── utils/                        # Utility helpers
 │   ├── __init__.py
@@ -606,4 +612,94 @@ This is expected behaviour. The static analyzer only catches what it can verify 
 
 ---
 
+---
+
+## 14. Evaluation Matrix
+
+CodeSage AI uses two standard RAG evaluation metrics for the **Ask About Code** tab. Both are sourced from the industry-standard RAG evaluation framework (Ragas / DeepEval / TruLens).
+
+---
+
+### 14.1 Faithfulness (Groundedness)
+
+**What it measures:** Every factual claim in the answer must be traceable back to the retrieved context (source documents). An answer that introduces information not present in the retrieved chunks is considered unfaithful — i.e. the model hallucinated.
+
+**Standard libraries:** Ragas, DeepEval, TruLens, LangSmith
+
+**Why chosen for this project:** CodeSage AI retrieves top-5 code chunks from ChromaDB and passes them as context to the LLM. If the LLM's answer references functions, variables, or behaviour that do not exist in those chunks, it is giving the user wrong information about their own codebase. Faithfulness directly catches this failure mode.
+
+| Property | Value |
+|---|---|
+| Score range | 0.0 – 1.0 (1.0 = fully grounded) |
+| Pass threshold | ≥ 0.50 |
+| Implementation | `compute_faithfulness()` in `evaluate.py` |
+| How it works | Tokenises answer and all retrieved chunks; score = (answer tokens found in context) ÷ (total answer tokens) |
+
+---
+
+### 14.2 Answer Relevancy
+
+**What it measures:** Whether the answer directly addresses the user's question. An answer can be factually grounded but still off-topic — this metric catches that.
+
+**Standard libraries:** Ragas, DeepEval, TruLens
+
+**Why chosen for this project:** The Ask About Code tab is a Q&A interface. A user asking "What does the calculate_tax function do?" should not receive an answer about a different function. Answer Relevancy ensures the model stays on-topic for every query.
+
+| Property | Value |
+|---|---|
+| Score range | 0.0 – 1.0 (1.0 = perfectly on-topic) |
+| Pass threshold | ≥ 0.40 |
+| Implementation | `compute_answer_relevancy()` in `evaluate.py` |
+| How it works | Extracts key tokens from the question; score = (question tokens found in answer) ÷ (total question tokens) |
+
+---
+
+### 14.3 How to Run
+
+```cmd
+# Activate venv first
+.\venv\Scripts\activate
+
+# Run both metrics on all RAG test cases (Ollama must be running)
+python evaluate.py
+
+# Save results as JSON
+python evaluate.py --output eval_report.json
+
+# Save results as plain text
+python evaluate.py --output eval_report.txt
+```
+
+**Files involved:**
+
+| File | Purpose |
+|---|---|
+| `evaluate.py` | Metric implementations + runner |
+| `tests/eval_cases.py` | RAG test cases (`RAG_CASES` — 5 cases, 3 answerable + 2 unanswerable) |
+
+**Example output:**
+
+```
+  Metric                           Avg Score    Threshold    Status
+  ────────────────────────────────────────────────────────────────
+  Faithfulness (Groundedness)         72.4%       ≥ 50%      PASS
+  Answer Relevancy                    65.1%       ≥ 40%      PASS
+  ────────────────────────────────────────────────────────────────
+  Metrics passed: 2/2
+```
+
+---
+
 *CodeSage AI — Built by Sonam Giri*
+# Activate the venv first — every time
+.\venv\Scripts\activate
+
+# Quick check — no Ollama needed, completes in ~12 seconds
+python evaluate.py --skip-llm
+
+# Full 20-metric run — Ollama must be running (it already is)
+python evaluate.py
+
+# Full run, save report
+python evaluate.py --output eval_report.json
+

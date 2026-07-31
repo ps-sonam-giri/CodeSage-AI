@@ -3,8 +3,10 @@ langchain
 langchain-community
 langchain-text-splitters
 langgraph
-chromadb
+faiss-cpu
 ollama
 pypdf
 python-dotenv
 watchdog
+psutil
+colorama

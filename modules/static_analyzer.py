@@ -534,13 +534,27 @@ def _analyze_c(code: str, ext: str) -> dict:
                 "type": "SyntaxError",
             })
 
+        # Parenthesis balance check
+        paren_count = code.count("(") - code.count(")")
+        if paren_count != 0:
+            errors.append({
+                "line": None,
+                "message": f"Mismatched parentheses: {abs(paren_count)} "
+                           f"{'extra opening' if paren_count > 0 else 'extra closing'} parenthesis",
+                "type": "SyntaxError",
+            })
+
         cpp_typos = {
             "namespacce": "namespace", "namesapce": "namespace",
             "inlcude": "include", "incldue": "include",
             "reutrn": "return", "retrun": "return",
-            "mian": "main", "mainn": "main",
+            "mian": "main",
             "cotu": "cout", "cou ": "cout ",
             "endll": "endl", "ednl": "endl",
+            # Common C header typos
+            "studio.h": "stdio.h", "sdtio.h": "stdio.h",
+            "stirng.h": "string.h", "stirng": "string",
+            "mth.h": "math.h", "amth.h": "math.h",
         }
         for lineno, line in enumerate(lines, 1):
             for typo, correct in cpp_typos.items():
@@ -549,6 +563,78 @@ def _analyze_c(code: str, ext: str) -> dict:
                         "line": lineno,
                         "message": f"Spelling error: `{typo}` should be `{correct}`",
                         "type": "SpellingError",
+                    })
+
+        # Detect repeated-character typos in known C keywords
+        # e.g. mainnnnn → main, printffff → printf
+        c_keywords_check = {
+            "main": re.compile(r'\bmai(n{2,})\b'),
+            "printf": re.compile(r'\bprint(f{2,})\b'),
+            "scanf": re.compile(r'\bscan(f{2,})\b'),
+            "return": re.compile(r'\bretur(n{2,})\b'),
+            "include": re.compile(r'\binclude{2,}\b'),
+        }
+        seen_repeat_lines = set()
+        for lineno, line in enumerate(lines, 1):
+            for correct_kw, pattern in c_keywords_check.items():
+                m = pattern.search(line)
+                if m and (lineno, correct_kw) not in seen_repeat_lines:
+                    seen_repeat_lines.add((lineno, correct_kw))
+                    # Extract the full matched word from the line
+                    full_m = re.search(r'\b' + correct_kw[:-1] + r'\w+\b', line)
+                    wrong = full_m.group() if full_m and full_m.group() != correct_kw else m.group()
+                    errors.append({
+                        "line": lineno,
+                        "message": f"Spelling error: `{wrong}` should be `{correct_kw}`",
+                        "type": "SpellingError",
+                    })
+
+        # Missing semicolons on declaration/statement lines
+        semicolon_pattern = re.compile(
+            r'^\s*(int|float|double|char|long|short|unsigned)\s+\w+\s*='
+        )
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            if (semicolon_pattern.match(line) and
+                    not stripped.endswith((";", "{", "}", "*/", ","))):
+                errors.append({
+                    "line": lineno,
+                    "message": f"Missing semicolon at end of statement: `{stripped}`",
+                    "type": "SyntaxError",
+                })
+
+        # Detect digit-suffix variable typos (e.g. b1 when b is declared)
+        # Find all declared variable names: "int x", "float y", etc.
+        declared = set()
+        decl_pattern = re.compile(
+            r'\b(int|float|double|char|long|short|unsigned)\s+(\w+)', re.IGNORECASE
+        )
+        for line in lines:
+            for m in decl_pattern.finditer(line):
+                declared.add(m.group(2))
+
+        # Find all identifiers used in expressions (after operators, in calls)
+        used_pattern = re.compile(r'\b([a-zA-Z_]\w*)\b')
+        c_keywords = {
+            "int", "float", "double", "char", "long", "short", "unsigned",
+            "void", "return", "if", "else", "for", "while", "do", "switch",
+            "case", "break", "continue", "struct", "typedef", "include",
+            "define", "printf", "scanf", "main", "NULL", "sizeof",
+        }
+        for lineno, line in enumerate(lines, 1):
+            for m in used_pattern.finditer(line):
+                name = m.group(1)
+                if name in c_keywords or name in declared:
+                    continue
+                # Check if stripping trailing digits gives a declared name
+                stripped = name.rstrip("0123456789")
+                if stripped != name and stripped in declared:
+                    errors.append({
+                        "line": lineno,
+                        "message": f"Undefined variable `{name}` — did you mean `{stripped}`?",
+                        "type": "UndefinedVariable",
                     })
 
     return _build_result(lang, errors, warnings)

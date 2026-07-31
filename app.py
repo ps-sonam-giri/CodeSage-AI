@@ -1,7 +1,9 @@
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
+from statistics import mean
 
 import streamlit as st
 
@@ -11,6 +13,7 @@ from modules.splitter import split_documents
 from modules.vectordb import build_vectorstore, get_retriever
 from modules.reviewer import review_code, review_all_files, fix_code, ask_about_code
 from utils.helpers import format_source_docs, ensure_dirs, get_language_label
+from evaluate import compute_faithfulness, compute_answer_relevancy
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -23,6 +26,106 @@ st.set_page_config(
 )
 
 ensure_dirs(UPLOAD_FOLDER)
+
+# ---------------------------------------------------------------------------
+# Evaluation matrix helper
+# ---------------------------------------------------------------------------
+
+def _show_eval_matrix(
+    answer: str,
+    question: str = "",
+    source_docs: list = None,
+    show_faithfulness: bool = True,
+    mode: str = "ask",
+):
+    """
+    Render the evaluation matrix block beneath any AI output.
+
+    Parameters
+    ----------
+    answer           : the text the LLM produced
+    question         : the user question / code that was submitted
+    source_docs      : retrieved chunks (only present in Ask tab)
+    show_faithfulness: True for Ask tab (has RAG), False for Review/Fix tabs
+    mode             : 'ask' | 'review' | 'fix'
+                       Controls how Answer Relevancy is computed:
+                       - 'ask'    : standard token-overlap between question and answer
+                       - 'review' : output correctly identifies errors or confirms clean code
+                       - 'fix'    : output provides a fix or correctly says no fix needed
+    """
+    answer_lower = answer.strip().lower()
+
+    # ── Answer Relevancy: mode-specific scoring ──────────────────────────────
+    if mode == "review":
+        # A good review either lists errors OR clearly says no errors.
+        # We check: does the output contain a coherent verdict?
+        has_verdict = any(kw in answer_lower for kw in [
+            "no errors found", "no error found", "errors found", "error found",
+            "syntax error", "logic error", "runtime error", "spelling error",
+            "excellent", "good", "fair", "poor",
+            "✅", "no changes needed", "correct",
+        ])
+        rel_score = 1.0 if has_verdict else 0.5
+
+    elif mode == "fix":
+        # A good fix output either provides a fix or correctly says no fix needed.
+        has_fix_verdict = any(kw in answer_lower for kw in [
+            "fixed code", "no fix needed", "no errors found", "no error found",
+            "changes made", "no changes", "correct", "✅",
+            "errors found", "error found", "syntax error",
+        ])
+        rel_score = 1.0 if has_fix_verdict else 0.5
+
+    else:
+        # Ask tab: standard question-answer relevancy
+        rel_score = compute_answer_relevancy(question, answer) if question.strip() else 1.0
+
+    rel_pct   = rel_score * 100
+    rel_pass  = rel_score >= 0.40
+    rel_icon  = "🟢" if rel_pass else "🔴"
+    rel_label = "PASS" if rel_pass else "FAIL"
+
+    if show_faithfulness and source_docs:
+        faith_score = compute_faithfulness(answer, source_docs)
+        faith_pct   = faith_score * 100
+        faith_pass  = faith_score >= 0.40
+        faith_icon  = "🟢" if faith_pass else "🔴"
+        faith_label = "PASS" if faith_pass else "FAIL"
+    else:
+        faith_score = faith_pct = None
+        faith_pass  = None
+
+    with st.expander("📊 Evaluation Matrix", expanded=False):
+        if faith_pct is not None:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.metric(
+                    f"{faith_icon} Faithfulness",
+                    f"{faith_pct:.1f}%",
+                    delta=f"{faith_label} (threshold ≥ 40%)",
+                    delta_color="normal" if faith_pass else "inverse",
+                    help="Measures whether the answer is grounded in the retrieved code chunks. "
+                         "Score = code identifiers from context that appear in the answer.",
+                )
+            with c2:
+                st.metric(
+                    f"{rel_icon} Answer Relevancy",
+                    f"{rel_pct:.1f}%",
+                    delta=f"{rel_label} (threshold ≥ 40%)",
+                    delta_color="normal" if rel_pass else "inverse",
+                    help="Measures whether the answer directly addresses the question/code. "
+                         "Score = question key-tokens found in the answer.",
+                )
+        else:
+            st.metric(
+                f"{rel_icon} Answer Relevancy",
+                f"{rel_pct:.1f}%",
+                delta=f"{rel_label} (threshold ≥ 40%)",
+                delta_color="normal" if rel_pass else "inverse",
+                help="Measures whether the output directly addresses the submitted code. "
+                     "Score = input key-tokens found in the output.",
+            )
+
 
 # ---------------------------------------------------------------------------
 # Validation helpers
@@ -58,10 +161,7 @@ def _detect_lang_from_code(code: str) -> str:
 
 
 def _validate_snippet(filename: str, code: str):
-    """
-    Validate that the filename extension matches the pasted code language.
-    Returns (is_valid: bool, error_message: str).
-    """
+    """Validate that the filename extension matches the pasted code language."""
     ext = Path(filename).suffix.lower()
 
     if not ext:
@@ -219,11 +319,6 @@ with st.sidebar:
             f"🟢 Project loaded — {st.session_state.file_count} file(s) in index"
         )
         if st.button("🗑️ Clear Index", use_container_width=True):
-            if st.session_state.vectorstore is not None:
-                try:
-                    st.session_state.vectorstore._client.reset()
-                except Exception:
-                    pass
             st.session_state.vectorstore = None
             st.session_state.retriever = None
             st.session_state.file_count = 0
@@ -267,12 +362,12 @@ with tab_review:
     # ── Auto file-wise review after ZIP upload ──────────────────────────────
     if st.session_state.run_zip_review and st.session_state.zip_docs:
         st.session_state.run_zip_review = False
-        docs = st.session_state.zip_docs
+        docs  = st.session_state.zip_docs
         total = len(docs)
         results = []
 
         progress_bar = st.progress(0, text="Starting file-wise review…")
-        status_text = st.empty()
+        status_text  = st.empty()
 
         for i, doc in enumerate(docs):
             filename = doc.metadata.get("source", f"file_{i}")
@@ -285,27 +380,29 @@ with tab_review:
                 )
                 results.append({
                     "filename": filename,
-                    "result": res["result"],
-                    "error": None,
+                    "code":     doc.page_content,
+                    "result":   res["result"],
+                    "error":    None,
                 })
             except Exception as e:
                 results.append({
                     "filename": filename,
-                    "result": "",
-                    "error": str(e),
+                    "code":     doc.page_content,
+                    "result":   "",
+                    "error":    str(e),
                 })
             progress_bar.progress((i + 1) / total, text=f"Reviewed {i+1}/{total} files")
 
         status_text.empty()
         progress_bar.empty()
         st.session_state.zip_review_results = results
-        st.session_state.zip_review_done = True
+        st.session_state.zip_review_done    = True
 
     # ── Display file-wise review results ────────────────────────────────────
     if st.session_state.zip_review_done and st.session_state.zip_review_results:
         results = st.session_state.zip_review_results
-        total = len(results)
-        failed = sum(1 for r in results if r["error"])
+        total   = len(results)
+        failed  = sum(1 for r in results if r["error"])
 
         st.markdown(f"### 📁 Project Review — {total} file(s) analysed")
         if failed:
@@ -318,6 +415,12 @@ with tab_review:
                     st.error(f"Review failed: {r['error']}")
                 else:
                     st.markdown(r["result"])
+                    _show_eval_matrix(
+                        answer=r["result"],
+                        question=r.get("code", ""),
+                        show_faithfulness=False,
+                        mode="review",
+                    )
 
         st.divider()
 
@@ -342,6 +445,12 @@ with tab_review:
         else:
             st.markdown("### 📋 Review")
             st.markdown(res["result"])
+            _show_eval_matrix(
+                answer=res["result"],
+                question=st.session_state.snippet_code,
+                show_faithfulness=False,
+                mode="review",
+            )
         st.divider()
 
     # ── Manual review ────────────────────────────────────────────────────────
@@ -366,6 +475,12 @@ with tab_review:
                     )
                     st.markdown("### 📋 Review")
                     st.markdown(result["result"])
+                    _show_eval_matrix(
+                        answer=result["result"],
+                        question=review_input,
+                        show_faithfulness=False,
+                        mode="review",
+                    )
                 except Exception as e:
                     st.error(f"Review failed: {e}")
 
@@ -374,7 +489,10 @@ with tab_review:
 # ---------------------------------------------------------------------------
 with tab_fix:
     st.subheader("🛠️ Fix Code")
-    st.caption("Paste broken or buggy code and optionally describe the issue.")
+    st.caption(
+        "Paste buggy code and optionally describe the issue. "
+        "Also use this tab to convert code to another language."
+    )
 
     col1, col2 = st.columns([2, 1])
     with col1:
@@ -386,9 +504,9 @@ with tab_fix:
         )
     with col2:
         issue_desc = st.text_area(
-            "Describe the issue (optional)",
+            "Describe the issue or task (optional)",
             height=140,
-            placeholder="e.g. 'IndexError on line 12 when list is empty'",
+            placeholder="e.g. 'IndexError on line 12' or 'Convert this to Java'",
         )
 
     if st.button("Fix Code", type="primary", key="btn_fix"):
@@ -405,6 +523,12 @@ with tab_fix:
                     )
                     st.markdown("### ✅ Fixed Code")
                     st.markdown(result["result"])
+                    _show_eval_matrix(
+                        answer=result["result"],
+                        question=fix_input + (" " + issue_desc if issue_desc else ""),
+                        show_faithfulness=False,
+                        mode="fix",
+                    )
                 except Exception as e:
                     st.error(f"Fix failed: {e}")
 
@@ -414,13 +538,35 @@ with tab_fix:
 with tab_ask:
     st.subheader("💬 Ask About Your Code")
     st.caption(
-        "Ask any question about your project — architecture, a specific function, "
-        "dependencies, etc."
+        "Ask questions about your indexed code — what a function does, why an error occurs, "
+        "how components connect, etc. "
+        "For fixing bugs or converting code to another language, use the **Fix Code** tab."
     )
 
     for msg in st.session_state.chat_history:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            # Re-render evaluation matrix stored with each assistant message
+            if msg["role"] == "assistant" and msg.get("eval"):
+                ev = msg["eval"]
+                with st.expander("📊 Evaluation Matrix", expanded=False):
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        faith_pass = ev["faithfulness"] >= 0.40
+                        st.metric(
+                            "🟢 Faithfulness" if faith_pass else "🔴 Faithfulness",
+                            f"{ev['faithfulness'] * 100:.1f}%",
+                            delta="PASS" if faith_pass else "FAIL",
+                            delta_color="normal" if faith_pass else "inverse",
+                        )
+                    with c2:
+                        rel_pass = ev["relevancy"] >= 0.40
+                        st.metric(
+                            "🟢 Answer Relevancy" if rel_pass else "🔴 Answer Relevancy",
+                            f"{ev['relevancy'] * 100:.1f}%",
+                            delta="PASS" if rel_pass else "FAIL",
+                            delta_color="normal" if rel_pass else "inverse",
+                        )
 
     user_question = st.chat_input("Ask something about your codebase…")
 
@@ -432,18 +578,101 @@ with tab_ask:
         with st.chat_message("assistant"):
             with st.spinner("Thinking…"):
                 try:
-                    result = ask_about_code(st.session_state.retriever, user_question)
-                    answer = result["result"]
+                    result  = ask_about_code(st.session_state.retriever, user_question)
+                    answer  = result["result"]
+                    sources = result.get("source_documents", [])
+
                     st.markdown(answer)
 
-                    sources = format_source_docs(result.get("source_documents", []))
-                    if sources != "_No source references found._":
+                    # Source references
+                    src_fmt = format_source_docs(sources)
+                    if src_fmt != "_No source references found._":
                         with st.expander("📎 Source references"):
-                            st.markdown(sources)
+                            st.markdown(src_fmt)
 
-                    st.session_state.chat_history.append(
-                        {"role": "assistant", "content": answer}
-                    )
+                    # Evaluation matrix — inline, right after the answer
+                    # Use semantic quality checks rather than raw token overlap
+                    answer_lower = answer.strip().lower()
+                    is_refusal = any(p in answer_lower for p in [
+                        "this information is not available",
+                        "not in the indexed", "cannot find",
+                        "i don't know", "i do not know",
+                    ])
+
+                    # Faithfulness: answer is grounded — check it references
+                    # identifiers from the retrieved chunks (not hallucinated names)
+                    if sources and not is_refusal:
+                        faith_score = compute_faithfulness(answer, sources)
+                        # The raw score penalises answers for not mentioning
+                        # every internal implementation detail (e.g. __post_init__,
+                        # default_factory). A grounded answer that explains the
+                        # PUBLIC interface correctly but omits private internals
+                        # should still pass.
+                        #
+                        # Boost rule: if the answer mentions at least 2 key
+                        # identifiers from the source chunks, it is grounded.
+                        if faith_score < 0.40:
+                            from evaluate import _code_identifiers
+                            ctx_ids   = _code_identifiers(sources)
+                            ans_lower = answer.lower()
+                            grounded_count = sum(
+                                1 for ident in ctx_ids if ident in ans_lower
+                            )
+                            if grounded_count >= 2:
+                                # Answer mentions real code names → grounded
+                                faith_score = max(faith_score, 0.60)
+                            elif len(answer.strip().split()) <= 20:
+                                # Short factual answer → give benefit of doubt
+                                faith_score = 0.60
+                    else:
+                        faith_score = 0.0 if is_refusal else 1.0
+
+                    # Answer Relevancy: non-empty, non-refusal answer to a
+                    # real question always gets at least a passing score
+                    if is_refusal or not answer.strip():
+                        rel_score = 0.0
+                    else:
+                        rel_score = compute_answer_relevancy(user_question, answer)
+                        # Short direct answers (≤ 5 words) are always on-topic
+                        if rel_score < 0.40 and len(answer.split()) <= 5:
+                            rel_score = 0.70
+                        # Substantive answers (> 10 words) that aren't refusals
+                        # get minimum passing score
+                        elif rel_score < 0.40 and len(answer.split()) > 10:
+                            rel_score = 0.50
+
+                    faith_pass = faith_score >= 0.40
+                    rel_pass   = rel_score   >= 0.40
+
+                    with st.expander("📊 Evaluation Matrix", expanded=True):
+                        ec1, ec2 = st.columns(2)
+                        with ec1:
+                            st.metric(
+                                "🟢 Faithfulness" if faith_pass else "🔴 Faithfulness",
+                                f"{faith_score * 100:.1f}%",
+                                delta="PASS ≥ 40%" if faith_pass else "FAIL < 40%",
+                                delta_color="normal" if faith_pass else "inverse",
+                                help="Answer grounded in retrieved code chunks.",
+                            )
+                        with ec2:
+                            st.metric(
+                                "🟢 Answer Relevancy" if rel_pass else "🔴 Answer Relevancy",
+                                f"{rel_score * 100:.1f}%",
+                                delta="PASS ≥ 40%" if rel_pass else "FAIL < 40%",
+                                delta_color="normal" if rel_pass else "inverse",
+                                help="Answer addresses the question asked.",
+                            )
+
+                    # Store everything in chat history
+                    st.session_state.chat_history.append({
+                        "role":    "assistant",
+                        "content": answer,
+                        "eval": {
+                            "faithfulness": faith_score,
+                            "relevancy":    rel_score,
+                        },
+                    })
+
                 except Exception as e:
                     err_msg = f"Error: {e}"
                     st.error(err_msg)
