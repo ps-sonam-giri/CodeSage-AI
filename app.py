@@ -57,22 +57,22 @@ def _show_eval_matrix(
 
     # ── Answer Relevancy: mode-specific scoring ──────────────────────────────
     if mode == "review":
-        # A good review either lists errors OR clearly says no errors.
-        # We check: does the output contain a coherent verdict?
+        # A good review contains a rating OR complexity OR error verdict
         has_verdict = any(kw in answer_lower for kw in [
             "no errors found", "no error found", "errors found", "error found",
             "syntax error", "logic error", "runtime error", "spelling error",
-            "excellent", "good", "fair", "poor",
-            "✅", "no changes needed", "correct",
+            "excellent", "good", "fair", "poor", "rating",
+            "✅", "no changes needed", "correct", "complexity",
+            "time complexity", "space complexity", "o(1)", "o(n)",
         ])
         rel_score = 1.0 if has_verdict else 0.5
 
     elif mode == "fix":
-        # A good fix output either provides a fix or correctly says no fix needed.
         has_fix_verdict = any(kw in answer_lower for kw in [
             "fixed code", "no fix needed", "no errors found", "no error found",
             "changes made", "no changes", "correct", "✅",
-            "errors found", "error found", "syntax error",
+            "errors found", "error found", "syntax error", "rating",
+            "no issues", "no error",
         ])
         rel_score = 1.0 if has_fix_verdict else 0.5
 

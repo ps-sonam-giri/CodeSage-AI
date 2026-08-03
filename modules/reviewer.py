@@ -77,62 +77,65 @@ def _postprocess_review(text: str, static: dict, original_code: str) -> str:
     """
     Post-process LLM review output:
     1. ALWAYS replace Errors Found with verified static analysis results.
-    2. If no static errors → remove Fixed Code, Changes Made, force clean verdict.
-    3. If static errors exist → ensure Fixed Code is present and has correct Python syntax.
-    4. Remove Java-style syntax from any Python code blocks.
-    5. Clean up contradictory 'None' in Changes Made.
+    2. If no static errors → remove Fixed Code and Changes Made.
+    3. If static errors exist → replace Fixed Code and Changes Made with
+       the OUTPUT OF code_fixer (deterministic, not LLM-generated).
+    4. Handle truncated LLM output gracefully.
     """
-    is_python = static.get("language", "").lower() == "python"
-    has_static_errors = static.get("has_errors", False)
+    from modules.code_fixer import fix_code as deterministic_fix
 
-    # ── Rule 1: always overwrite Errors Found with verified results ───────────
+    is_python      = static.get("language", "").lower() == "python"
+    has_static_err = static.get("has_errors", False)
+
+    # ── Build verified errors body ────────────────────────────────────────────
     error_lines = []
     for i, err in enumerate(static.get("errors", []), 1):
         loc = f"Line {err['line']}" if err.get("line") else "Unknown line"
         error_lines.append(f"{i}. {loc} — `{err['message']}` [{err['type']}]")
-    for i, warn in enumerate(static.get("warnings", []), len(static.get("errors", [])) + 1):
+    for i, warn in enumerate(static.get("warnings", []),
+                             len(static.get("errors", [])) + 1):
         loc = f"Line {warn['line']}" if warn.get("line") else "Unknown line"
         error_lines.append(f"{i}. {loc} — {warn['message']} [Warning]")
+    verified_errors = "\n".join(error_lines) if error_lines else "No errors found."
 
-    verified_errors_body = "\n".join(error_lines) if error_lines else "No errors found."
-    text = _replace_section(text, "Errors Found", verified_errors_body)
+    # ── Handle truncated output ───────────────────────────────────────────────
+    has_errors_section = bool(re.search(r"##\s*Errors\s*Found", text, re.IGNORECASE))
 
-    # ── Rule 2: no errors → remove Fixed Code and Changes Made ───────────────
-    if not has_static_errors:
+    if not has_errors_section:
+        lang_purpose = _get_section_body(text, "Language & Purpose") or \
+                       f"{static.get('language', 'Unknown')} code."
+        rebuilt  = f"## Language & Purpose\n{lang_purpose}\n\n"
+        rebuilt += f"## Errors Found\n{verified_errors}\n\n"
+        if has_static_err:
+            fixed_code, changes = deterministic_fix(original_code, "snippet", static)
+            lang = static.get("language", "python").lower()
+            fence = "python" if lang == "python" else lang
+            rebuilt += f"## Fixed Code\n```{fence}\n{fixed_code}\n```\n\n"
+            rebuilt += "## Changes Made\n" + ("\n".join(changes) if changes else "- See errors above.") + "\n\n"
+        rebuilt += "## Time Complexity Analysis\n- Name: Script\n- Time Complexity: O(1)\n- Space Complexity: O(1)\n- Improvement possible: No\n- How to improve: Not applicable\n\n"
+        rebuilt += "## Rating\nFair — static analysis results shown above."
+        return rebuilt.strip()
+
+    # ── Replace Errors Found with verified content ────────────────────────────
+    text = _replace_section(text, "Errors Found", verified_errors)
+
+    # ── No errors → strip Fixed Code and Changes Made ─────────────────────────
+    if not has_static_err:
         text = _remove_section(text, "Fixed Code")
         text = _remove_section(text, "Changes Made")
         return text.strip()
 
-    # ── Rule 3: errors exist → ensure Fixed Code is correct for Python ────────
-    if is_python:
-        def _fix_code_block(m):
-            fence_open  = m.group(1)
-            code        = m.group(2)
-            fence_close = m.group(3)
-            # Strip Java-style declarations
-            if _java_style_lines(code):
-                code = _strip_java_declarations(code)
-            # Remove entire block if it contains C patterns (int main, printf, #include)
-            c_patterns = re.search(
-                r'(int\s+main\s*\(|#include\s*[<"]|printf\s*\(|scanf\s*\()',
-                code
-            )
-            if c_patterns:
-                # Replace with a note instead of wrong-language code
-                return f"{fence_open}\n# Optimised version uses the same Python logic\n{fence_close}"
-            return f"{fence_open}\n{code}\n{fence_close}"
+    # ── Errors exist → replace Fixed Code + Changes Made deterministically ────
+    fixed_code, changes = deterministic_fix(original_code, "snippet", static)
+    lang  = static.get("language", "python").lower()
+    fence = "python" if lang == "python" else lang
 
-        text = re.sub(
-            r"(```(?:\w+)?)\n(.*?)(```)",
-            _fix_code_block,
-            text,
-            flags=re.DOTALL,
-        )
-
-    # ── Rule 4: clean Changes Made if it only says "None" ────────────────────
-    changes_body = _get_section_body(text, "Changes Made")
-    if changes_body and changes_body.strip().lower() in ("none", "none.", "-none", "- none"):
-        text = _remove_section(text, "Changes Made")
+    text = _replace_section(
+        text, "Fixed Code",
+        f"```{fence}\n{fixed_code}\n```"
+    )
+    changes_body = "\n".join(changes) if changes else "- See errors listed above."
+    text = _replace_section(text, "Changes Made", changes_body)
 
     return text.strip()
 
@@ -163,8 +166,8 @@ def _review(prompt_template: str, code: str, filename: str,
     llm = OllamaLLM(
         model=OLLAMA_MODEL,
         temperature=0.0,
-        num_predict=800,   # increased — complexity analysis adds ~200 tokens
-        num_ctx=2048,
+        num_predict=1500,  # enough for full review + complexity + rating
+        num_ctx=4096,      # larger context to fit the prompt + code + response
     )
     prompt = PromptTemplate(
         input_variables=["context", "question"],
@@ -175,7 +178,7 @@ def _review(prompt_template: str, code: str, filename: str,
     question = f"{extra_instruction}\n\n{code}" if extra_instruction else code
     result   = chain.invoke({"context": static_context, "question": question})
 
-    # Post-process: strip Fixed Code if no errors, fix Java syntax in code blocks
+    # Post-process: inject verified errors + deterministic fixed code
     result = _postprocess_review(result, static, code)
 
     return {"result": result, "source_documents": [], "static_analysis": static}

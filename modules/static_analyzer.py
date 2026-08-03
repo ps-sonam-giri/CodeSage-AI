@@ -296,6 +296,8 @@ def _analyze_python(code: str) -> dict:
     }
     common_typos = {
         "pint": "print", "pritn": "print", "prnt": "print",
+        "printf": "print",   # C function used in Python by mistake
+        "println": "print",  # Java function used in Python by mistake
         "retrun": "return", "reutrn": "return", "retun": "return",
         "improt": "import", "imoprt": "import",
         "clss": "class", "calss": "class",
@@ -593,19 +595,86 @@ def _analyze_c(code: str, ext: str) -> dict:
         semicolon_pattern = re.compile(
             r'^\s*(int|float|double|char|long|short|unsigned)\s+\w+\s*='
         )
+        # General statement lines that must end with semicolon
+        # Covers: function calls, assignments, return, declarations
+        general_stmt_pattern = re.compile(
+            r'^\s*('
+            r'(int|float|double|char|long|short|unsigned|void)\s+'  # declarations
+            r'|\w+\s*\(.*\)'                                         # function calls: scanf(), printf(), etc.
+            r'|\w+\s*(=|\+=|-=|\*=|/=)'                             # assignments
+            r'|return\s+'                                            # return statements
+            r'|break\s*$'                                            # break
+            r'|continue\s*$'                                         # continue
+            r')'
+        )
         for lineno, line in enumerate(lines, 1):
             stripped = line.strip()
-            if not stripped or stripped.startswith("//") or stripped.startswith("*"):
+            if not stripped or stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("#"):
                 continue
-            if (semicolon_pattern.match(line) and
-                    not stripped.endswith((";", "{", "}", "*/", ","))):
+            # Skip lines ending with { } , already having ;
+            if stripped.endswith((";", "{", "}", ",", ":")):
+                continue
+            # Skip preprocessor, comments, blank
+            if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("#"):
+                continue
+            if general_stmt_pattern.match(line):
                 errors.append({
                     "line": lineno,
                     "message": f"Missing semicolon at end of statement: `{stripped}`",
                     "type": "SyntaxError",
                 })
 
-        # Detect digit-suffix variable typos (e.g. b1 when b is declared)
+        # ── Missing & in scanf arguments ─────────────────────────────────────
+        scanf_pattern = re.compile(r'\bscanf\s*\(([^)]+)\)')
+        for lineno, line in enumerate(lines, 1):
+            m = scanf_pattern.search(line)
+            if m:
+                args = m.group(1).split(",")
+                # Check each argument after the format string
+                for arg in args[1:]:
+                    arg = arg.strip()
+                    # Valid: &varname or array name — Invalid: plain varname
+                    if arg and not arg.startswith("&") and not arg.startswith("*"):
+                        # Check it looks like a plain variable (no & or *)
+                        if re.match(r'^[a-zA-Z_]\w*$', arg):
+                            errors.append({
+                                "line": lineno,
+                                "message": f"Missing `&` in scanf argument: `{arg}` should be `&{arg}` — scanf needs the address of the variable",
+                                "type": "ArgumentError",
+                            })
+
+        # ── Invalid printf/scanf format specifiers ────────────────────────────
+        valid_formats = {"%d", "%i", "%f", "%lf", "%c", "%s", "%u", "%ld",
+                         "%li", "%lld", "%o", "%x", "%X", "%e", "%g", "%p", "%%"}
+        format_call_pattern = re.compile(r'\b(printf|scanf|fprintf|sprintf)\s*\(\s*"([^"]*)"')
+        for lineno, line in enumerate(lines, 1):
+            m = format_call_pattern.search(line)
+            if m:
+                fmt_str = m.group(2)
+                # Extract all format specifiers
+                specs = re.findall(r'%[\w.]*', fmt_str)
+                for spec in specs:
+                    # Normalise width specifiers like %5d → %d
+                    normalised = re.sub(r'%[\d.]*', '%', spec) + spec[-1]
+                    if normalised not in valid_formats and spec not in valid_formats:
+                        errors.append({
+                            "line": lineno,
+                            "message": f"Invalid format specifier `{spec}` in format string — valid ones include %d, %f, %s, %c, %lf",
+                            "type": "FormatError",
+                        })
+
+        # ── printf with no format string ──────────────────────────────────────
+        printf_noformat = re.compile(r'\bprintf\s*\(\s*(?!")')
+        for lineno, line in enumerate(lines, 1):
+            if printf_noformat.search(line):
+                errors.append({
+                    "line": lineno,
+                    "message": "printf called without a format string — first argument must be a string literal like `\"%d\"`",
+                    "type": "ArgumentError",
+                })
+
+        # ── scanf with invalid format specifiers ──────────────────────────────
+        # (already handled by format_call_pattern above)
         # Find all declared variable names: "int x", "float y", etc.
         declared = set()
         decl_pattern = re.compile(
