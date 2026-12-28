@@ -7,7 +7,7 @@ from statistics import mean
 
 import streamlit as st
 
-from config import UPLOAD_FOLDER
+from config import UPLOAD_FOLDER, provider_label
 from modules.loader import extract_zip, load_code_files, load_single_file
 from modules.splitter import split_documents
 from modules.vectordb import build_vectorstore, get_retriever
@@ -220,7 +220,7 @@ if "run_zip_review" not in st.session_state:
 with st.sidebar:
     st.image("https://img.icons8.com/fluency/96/source-code.png", width=64)
     st.title("CodeSage AI 🧠")
-    st.caption("Local AI-powered code reviewer — no data leaves your machine.")
+    st.caption(f"AI code reviewer · LLM: {provider_label()}")
 
     st.divider()
     st.subheader("📂 Load Your Project")
@@ -335,7 +335,7 @@ with st.sidebar:
         st.info("⬆️ Upload a project or paste code to get started.")
 
     st.divider()
-    st.caption("Powered by Ollama · LangChain · ChromaDB")
+    st.caption(f"Powered by {provider_label()} · LangChain · FAISS")
 
 # ---------------------------------------------------------------------------
 # Main area
