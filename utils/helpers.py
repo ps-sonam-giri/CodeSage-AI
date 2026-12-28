@@ -18,7 +18,8 @@ def load_prompt(filename: str) -> str:
     Raises:
         FileNotFoundError if the file does not exist.
     """
-    path = PROMPTS_DIR / filename
+    # Basename only: never let a caller escape the prompts directory.
+    path = PROMPTS_DIR / Path(filename).name
     if not path.exists():
         raise FileNotFoundError(f"Prompt file not found: {path}")
     return path.read_text(encoding="utf-8")
@@ -35,10 +36,11 @@ def format_source_docs(source_documents: list) -> str:
     lines = []
     seen = set()
     for doc in source_documents:
-        src = doc.metadata.get("source", "unknown")
+        # Escape markdown metacharacters: filenames/previews are untrusted.
+        src = str(doc.metadata.get("source", "unknown")).replace("`", "'").replace("[", "(").replace("]", ")")
         if src not in seen:
             seen.add(src)
-            preview = doc.page_content[:120].replace("\n", " ").strip()
+            preview = doc.page_content[:120].replace("`", "'").replace("\n", " ").strip()
             lines.append(f"- **{src}**: `{preview}…`")
 
     return "\n".join(lines)
