@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import tempfile
@@ -7,12 +8,20 @@ from statistics import mean
 
 import streamlit as st
 
-from config import UPLOAD_FOLDER, provider_label
+from config import (
+    MAX_CHAT_MESSAGES,
+    MAX_ISSUE_CHARS,
+    MAX_QUESTION_CHARS,
+    MAX_REVIEW_FILES,
+    MAX_SNIPPET_CHARS,
+    MAX_ZIP_UPLOAD_BYTES,
+    provider_label,
+)
 from modules.loader import extract_zip, load_code_files, load_single_file
 from modules.splitter import split_documents
 from modules.vectordb import build_vectorstore, get_retriever
 from modules.reviewer import review_code, review_all_files, fix_code, ask_about_code
-from utils.helpers import format_source_docs, ensure_dirs, get_language_label
+from utils.helpers import format_source_docs
 from evaluate import compute_faithfulness, compute_answer_relevancy
 
 # ---------------------------------------------------------------------------
@@ -25,7 +34,21 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-ensure_dirs(UPLOAD_FOLDER)
+logger = logging.getLogger(__name__)
+
+
+def _show_error(action: str, exc: Exception) -> None:
+    """User-safe error: our ValueErrors are shown, provider errors are not
+    (they can embed request URLs / key fragments). Full detail goes to logs."""
+    logger.exception("%s failed", action)
+    if isinstance(exc, ValueError):
+        st.error(str(exc))
+    else:
+        st.error(
+            f"{action} failed. Please try again in a moment; if it keeps "
+            "happening, the free-tier AI quota may be exhausted."
+        )
+
 
 # ---------------------------------------------------------------------------
 # Evaluation matrix helper
@@ -218,9 +241,13 @@ if "run_zip_review" not in st.session_state:
 # Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.image("https://img.icons8.com/fluency/96/source-code.png", width=64)
     st.title("CodeSage AI 🧠")
     st.caption(f"AI code reviewer · LLM: {provider_label()}")
+    st.caption(
+        "Privacy: when Gemini is configured, submitted code is sent to "
+        "Google's Gemini API. Don't upload secrets, keys, or private code "
+        "you can't share. Nothing is stored after your session."
+    )
 
     st.divider()
     st.subheader("📂 Load Your Project")
@@ -232,20 +259,26 @@ with st.sidebar:
     )
 
     if input_method == "Upload ZIP":
-        uploaded_zip = st.file_uploader("Upload project ZIP", type=["zip"])
+        uploaded_zip = st.file_uploader(
+            f"Upload project ZIP (max {MAX_ZIP_UPLOAD_BYTES // (1024 * 1024)} MB)",
+            type=["zip"],
+        )
 
         if uploaded_zip and st.button("🔍 Index & Review All Files", use_container_width=True):
-            with st.spinner("Extracting and indexing files…"):
+            if uploaded_zip.size > MAX_ZIP_UPLOAD_BYTES:
+                st.error(f"ZIP is too large (limit {MAX_ZIP_UPLOAD_BYTES // (1024 * 1024)} MB).")
+            else:
+              with st.spinner("Extracting and indexing files…"):
                 try:
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
-                        tmp.write(uploaded_zip.read())
-                        tmp_path = tmp.name
-
-                    extract_path = os.path.join(UPLOAD_FOLDER, "project")
-                    extract_zip(tmp_path, extract_path)
-                    os.unlink(tmp_path)
-
-                    docs = load_code_files(extract_path)
+                    # Per-session temp dir: concurrent users never share a
+                    # folder, and nothing persists after indexing.
+                    with tempfile.TemporaryDirectory(prefix="codesage-") as tmpdir:
+                        zip_path = os.path.join(tmpdir, "upload.zip")
+                        with open(zip_path, "wb") as fh:
+                            fh.write(uploaded_zip.getvalue())
+                        extract_path = os.path.join(tmpdir, "project")
+                        extract_zip(zip_path, extract_path)
+                        docs = load_code_files(extract_path)
                     if not docs:
                         st.error("No supported source files found in the ZIP.")
                     else:
@@ -268,15 +301,21 @@ with st.sidebar:
                         st.success(
                             f"✅ Indexed **{len(docs)} files** → **{len(chunks)} chunks**"
                         )
+                        if len(docs) > MAX_REVIEW_FILES:
+                            st.warning(
+                                f"Auto-review covers the first {MAX_REVIEW_FILES} files "
+                                "(free-tier quota guard). All indexed files are still "
+                                "available in the Ask tab."
+                            )
                 except Exception as e:
-                    st.error(f"Error during indexing: {e}")
+                    _show_error("Indexing", e)
 
     else:
         snippet_filename = st.text_input(
             "Filename — must match the language (e.g. main.py, Sort.java, app.js)",
             value="snippet.py",
         )
-        snippet_content = st.text_area("Paste your code here", height=200)
+        snippet_content = st.text_area("Paste your code here", height=200, max_chars=MAX_SNIPPET_CHARS)
 
         if st.button("🔍 Index & Review", use_container_width=True):
             if not snippet_content.strip():
@@ -310,7 +349,7 @@ with st.sidebar:
                             st.session_state.run_zip_review = False
                             st.success(f"✅ Indexed snippet → **{len(chunks)} chunks**")
                         except Exception as e:
-                            st.error(f"Error during indexing: {e}")
+                            _show_error("Indexing", e)
 
     st.divider()
 
@@ -362,7 +401,7 @@ with tab_review:
     # ── Auto file-wise review after ZIP upload ──────────────────────────────
     if st.session_state.run_zip_review and st.session_state.zip_docs:
         st.session_state.run_zip_review = False
-        docs  = st.session_state.zip_docs
+        docs  = st.session_state.zip_docs[:MAX_REVIEW_FILES]
         total = len(docs)
         results = []
 
@@ -385,11 +424,13 @@ with tab_review:
                     "error":    None,
                 })
             except Exception as e:
+                logger.exception("ZIP file review failed for %s", filename)
                 results.append({
                     "filename": filename,
                     "code":     doc.page_content,
                     "result":   "",
-                    "error":    str(e),
+                    "error":    str(e) if isinstance(e, ValueError)
+                                else "Review failed for this file. Please try again.",
                 })
             progress_bar.progress((i + 1) / total, text=f"Reviewed {i+1}/{total} files")
 
@@ -436,7 +477,11 @@ with tab_review:
                 )
                 st.session_state.auto_review_result = result
             except Exception as e:
-                st.session_state.auto_review_result = {"error": str(e)}
+                logger.exception("Auto review failed")
+                st.session_state.auto_review_result = {
+                    "error": str(e) if isinstance(e, ValueError)
+                             else "Review failed. Please try again."
+                }
 
     if st.session_state.auto_review_result:
         res = st.session_state.auto_review_result
@@ -459,6 +504,7 @@ with tab_review:
         "Code to review",
         value=st.session_state.snippet_code,
         height=280,
+        max_chars=MAX_SNIPPET_CHARS,
         placeholder="Paste code here…",
     )
 
@@ -482,7 +528,7 @@ with tab_review:
                         mode="review",
                     )
                 except Exception as e:
-                    st.error(f"Review failed: {e}")
+                    _show_error("Review", e)
 
 # ---------------------------------------------------------------------------
 # Tab 2 – Fix
@@ -500,12 +546,14 @@ with tab_fix:
             "Buggy code",
             value=st.session_state.snippet_code,
             height=280,
+            max_chars=MAX_SNIPPET_CHARS,
             placeholder="Paste code to fix…",
         )
     with col2:
         issue_desc = st.text_area(
             "Describe the issue or task (optional)",
             height=140,
+            max_chars=MAX_ISSUE_CHARS,
             placeholder="e.g. 'IndexError on line 12' or 'Convert this to Java'",
         )
 
@@ -530,7 +578,7 @@ with tab_fix:
                         mode="fix",
                     )
                 except Exception as e:
-                    st.error(f"Fix failed: {e}")
+                    _show_error("Fix", e)
 
 # ---------------------------------------------------------------------------
 # Tab 3 – Chat / Ask
@@ -568,10 +616,11 @@ with tab_ask:
                             delta_color="normal" if rel_pass else "inverse",
                         )
 
-    user_question = st.chat_input("Ask something about your codebase…")
+    user_question = st.chat_input("Ask something about your codebase…", max_chars=MAX_QUESTION_CHARS)
 
     if user_question:
         st.session_state.chat_history.append({"role": "user", "content": user_question})
+        st.session_state.chat_history = st.session_state.chat_history[-MAX_CHAT_MESSAGES:]
         with st.chat_message("user"):
             st.markdown(user_question)
 
@@ -674,7 +723,10 @@ with tab_ask:
                     })
 
                 except Exception as e:
-                    err_msg = f"Error: {e}"
+                    logger.exception("Ask failed")
+                    err_msg = str(e) if isinstance(e, ValueError) else (
+                        "Sorry, that request failed. Please try again in a moment."
+                    )
                     st.error(err_msg)
                     st.session_state.chat_history.append(
                         {"role": "assistant", "content": err_msg}

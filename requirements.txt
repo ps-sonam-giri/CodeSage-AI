@@ -1,4 +1,6 @@
-# Pinned for Python 3.12 (Streamlit Community Cloud: pick Python 3.12)
+# Pinned direct dependencies for Python 3.12
+# (Streamlit Community Cloud: Advanced settings -> Python 3.12).
+# Transitive deps are resolved by pip; re-test before bumping any pin.
 streamlit==1.40.2
 langchain-core==0.3.28
 langchain-community==0.3.5
@@ -6,5 +8,3 @@ langchain-text-splitters==0.3.2
 langchain-google-genai==2.0.7
 langchain-ollama==0.2.2
 faiss-cpu==1.9.0.post1
-pypdf==5.1.0
-python-dotenv==1.0.1

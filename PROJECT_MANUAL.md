@@ -1,5 +1,9 @@
 # CodeSage AI — Complete Project Manual
 
+> ⚠️ **Historical document.** Parts describe the old ChromaDB/Ollama-only
+> design. For current architecture, limits and Streamlit Cloud deployment,
+> see `README.md`.
+
 ---
 
 ## Table of Contents

@@ -81,3 +81,25 @@ def provider_label():
     if provider == "ollama":
         return f"Ollama local ({OLLAMA_MODEL})"
     return "Static analyzer only (no LLM configured)"
+
+# ---------------------------------------------------------------------------
+# Production safety limits (free-tier friendly; enforced in loader/app/reviewer)
+# ---------------------------------------------------------------------------
+MAX_ZIP_UPLOAD_BYTES = 10 * 1024 * 1024      # compressed ZIP size
+MAX_ZIP_ENTRIES = 500                        # entries inspected in a ZIP
+MAX_EXTRACTED_BYTES = 25 * 1024 * 1024       # total uncompressed bytes extracted
+MAX_FILE_BYTES = 512 * 1024                  # per source file indexed
+MAX_INDEX_FILES = 200                        # files indexed from one ZIP
+MAX_TOTAL_INDEX_CHARS = 2_000_000            # total indexed text
+MAX_CHUNKS = 2500                            # chunks embedded per index
+MAX_SNIPPET_CHARS = 60_000                   # code sent to review/fix at once
+MAX_QUESTION_CHARS = 2_000                   # Ask-tab question
+MAX_ISSUE_CHARS = 2_000                      # Fix-tab issue description
+MAX_REVIEW_FILES = 30                        # auto LLM reviews per ZIP (quota guard)
+MAX_CHAT_MESSAGES = 50                       # kept in session state
+
+# Compiling untrusted Java/C/C++ with javac/gcc is OFF by default in
+# production. Opt in locally only: CODESAGE_ALLOW_COMPILER_CHECKS=1
+ALLOW_COMPILER_CHECKS = os.environ.get(
+    "CODESAGE_ALLOW_COMPILER_CHECKS", ""
+).strip().lower() in {"1", "true", "yes"}

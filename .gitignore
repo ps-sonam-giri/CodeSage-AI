@@ -27,3 +27,11 @@ Thumbs.db
 
 # Streamlit secrets — never commit real keys
 .streamlit/secrets.toml
+
+# Local env files (keep only the example, if any)
+.env.*
+!.env.example
+
+# Runtime artefacts
+faiss_index/
+*.zip
