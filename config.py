@@ -21,7 +21,7 @@ EMBEDDING_MODEL = os.environ.get("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_EMBEDDING_MODEL = os.environ.get(
-    "GEMINI_EMBEDDING_MODEL", "models/text-embedding-004"
+    "GEMINI_EMBEDDING_MODEL", "models/gemini-embedding-001"
 )
 
 UPLOAD_FOLDER = "uploads"
