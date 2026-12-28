@@ -1,12 +1,10 @@
 import re
 
-from langchain_ollama import OllamaLLM
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from modules.static_analyzer import analyze, format_static_results
-from modules.rag import build_rag_chain, run_chain
+from modules.rag import NO_LLM_MESSAGE, build_rag_chain, get_llm, run_chain
 from utils.helpers import load_prompt
-from config import OLLAMA_MODEL
 
 
 # Languages where static analysis is 100% deterministic.
@@ -163,12 +161,13 @@ def _review(prompt_template: str, code: str, filename: str,
 
     static_context = format_static_results(static, code.splitlines())
 
-    llm = OllamaLLM(
-        model=OLLAMA_MODEL,
-        temperature=0.0,
-        num_predict=1500,  # enough for full review + complexity + rating
-        num_ctx=4096,      # larger context to fit the prompt + code + response
-    )
+    llm = get_llm(max_output_tokens=1500)
+    if llm is None:
+        # Static-analyzer-only mode (e.g. cloud deploy without API key):
+        # deterministic errors + fix, honest note about missing LLM parts.
+        result = _postprocess_review("", static, code)
+        result += f"\n\n> {NO_LLM_MESSAGE}"
+        return {"result": result, "source_documents": [], "static_analysis": static}
     prompt = PromptTemplate(
         input_variables=["context", "question"],
         template=prompt_template,
