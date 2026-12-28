@@ -11,6 +11,8 @@ Why FAISS:
 """
 
 from langchain_community.vectorstores import FAISS
+
+from config import MAX_CHUNKS
 from modules.embeddings import get_embeddings
 
 
@@ -31,9 +33,15 @@ def build_vectorstore(chunks: list, existing_client=None) -> FAISS:
     -------
     FAISS vectorstore object
     """
+    if not chunks:
+        raise ValueError('No code chunks to index.')
+    if len(chunks) > MAX_CHUNKS:
+        raise ValueError(
+            f'Project is too large to index (limit {MAX_CHUNKS:,} chunks). '
+            'Upload a smaller ZIP.'
+        )
     embeddings = get_embeddings()
-    vectorstore = FAISS.from_documents(chunks, embeddings)
-    return vectorstore
+    return FAISS.from_documents(chunks, embeddings)
 
 
 def load_vectorstore():
@@ -46,4 +54,5 @@ def load_vectorstore():
 
 def get_retriever(vectorstore: FAISS, k: int = 5):
     """Return a retriever that fetches the top-k most relevant chunks."""
-    return vectorstore.as_retriever(search_kwargs={"k": k})
+    total = getattr(getattr(vectorstore, "index", None), "ntotal", k)
+    return vectorstore.as_retriever(search_kwargs={"k": max(1, min(k, total or k))})

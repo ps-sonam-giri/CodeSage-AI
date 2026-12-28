@@ -12,6 +12,7 @@ from config import (
     GEMINI_MODEL,
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
+    MAX_QUESTION_CHARS,
     get_gemini_api_key,
     llm_provider,
 )
@@ -35,6 +36,8 @@ def get_llm(max_output_tokens=512):
             google_api_key=get_gemini_api_key(),
             temperature=0.0,
             max_output_tokens=max_output_tokens,
+            max_retries=2,   # default 6 can hang + burn free-tier quota
+            timeout=60,
         )
     if provider == "ollama":
         from langchain_ollama import OllamaLLM
@@ -53,7 +56,8 @@ _get_llm = get_llm
 
 
 def _format_docs(docs):
-    return "\n\n---\n\n".join(doc.page_content for doc in docs)
+    # 5 chunks x ~1000 chars by construction; cap anyway as a hard guard.
+    return "\n\n---\n\n".join(doc.page_content for doc in docs)[:12000]
 
 
 def build_rag_chain(retriever, prompt_template):
@@ -69,6 +73,8 @@ def build_rag_chain(retriever, prompt_template):
 
 
 def run_chain(chain_bundle, query):
+    if len(query) > MAX_QUESTION_CHARS:
+        raise ValueError(f'Question is too long (limit {MAX_QUESTION_CHARS:,} characters).')
     chain = chain_bundle["chain"]
     retriever = chain_bundle["retriever"]
     source_docs = retriever.invoke(query) if retriever is not None else []

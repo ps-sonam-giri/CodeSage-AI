@@ -14,6 +14,11 @@ import os
 import re
 from pathlib import Path
 
+try:
+    from config import ALLOW_COMPILER_CHECKS
+except Exception:  # standalone use
+    ALLOW_COMPILER_CHECKS = False
+
 
 def analyze(code: str, filename: str) -> dict:
     """
@@ -93,6 +98,12 @@ def _analyze_python(code: str) -> dict:
     # 1. Syntax check via ast.parse
     try:
         tree = ast.parse(code)
+    except (RecursionError, MemoryError):
+        return _build_result("Python", [{
+            "line": None,
+            "message": "Code is too deeply nested to analyse safely.",
+            "type": "SyntaxError",
+        }], warnings)
     except SyntaxError as e:
         errors.append({
             "line": e.lineno,
@@ -281,7 +292,14 @@ def _analyze_python(code: str) -> dict:
             self.generic_visit(node)
 
     checker = Checker()
-    checker.visit(tree)
+    try:
+        checker.visit(tree)
+    except RecursionError:
+        return _build_result('Python', errors + [{
+            'line': None,
+            'message': 'Code is too deeply nested to analyse safely.',
+            'type': 'SyntaxError',
+        }], warnings)
 
     # 3. Spell-check known built-in names in each line
     builtins = {
@@ -346,8 +364,11 @@ def _analyze_java(code: str) -> dict:
     errors = []
     warnings = []
 
-    # Check if javac is available
+    # Compiling untrusted code is opt-in (local only); text checks otherwise.
+    javac_available = False
     try:
+        if not ALLOW_COMPILER_CHECKS:
+            raise FileNotFoundError
         result = subprocess.run(
             ["javac", "--version"],
             capture_output=True, text=True, timeout=5
@@ -367,10 +388,13 @@ def _analyze_java(code: str) -> dict:
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(code)
 
-            result = subprocess.run(
-                ["javac", filepath],
-                capture_output=True, text=True, timeout=30
-            )
+            try:
+                result = subprocess.run(
+                    ["javac", filepath],
+                    capture_output=True, text=True, timeout=15
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                return _build_result("Java", *_java_text_checks(code))
 
             if result.returncode != 0:
                 for line in result.stderr.splitlines():
@@ -495,7 +519,10 @@ def _analyze_c(code: str, ext: str) -> dict:
 
     # Check for gcc/g++
     compiler = "g++" if ext == ".cpp" else "gcc"
+    compiler_available = False
     try:
+        if not ALLOW_COMPILER_CHECKS:
+            raise FileNotFoundError
         result = subprocess.run(
             [compiler, "--version"],
             capture_output=True, text=True, timeout=5
@@ -510,10 +537,19 @@ def _analyze_c(code: str, ext: str) -> dict:
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(code)
 
-            result = subprocess.run(
-                [compiler, "-fsyntax-only", "-Wall", filepath],
-                capture_output=True, text=True, timeout=30
-            )
+            try:
+                result = subprocess.run(
+                    [compiler, "-fsyntax-only", "-Wall", filepath],
+                    capture_output=True, text=True, timeout=15
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                result = None
+            if result is None:
+                return _build_result(lang, [{
+                    "line": None,
+                    "message": "Compiler check timed out; text checks only.",
+                    "type": "CompileError",
+                }], [])
 
             for line in result.stderr.splitlines():
                 m = re.match(r'.+:(\d+):\d+:\s*(error|warning):\s*(.+)', line)
@@ -716,6 +752,8 @@ def _no_analysis(ext: str) -> dict:
 
 
 def _build_result(language: str, errors: list, warnings: list) -> dict:
+    errors = [{**e, "message": str(e.get("message", ""))[:500]} for e in errors[:100]]
+    warnings = [{**w, "message": str(w.get("message", ""))[:500]} for w in warnings[:100]]
     has_errors = len(errors) > 0
 
     if not errors and not warnings:

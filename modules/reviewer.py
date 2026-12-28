@@ -4,6 +4,7 @@ from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from modules.static_analyzer import analyze, format_static_results
 from modules.rag import NO_LLM_MESSAGE, build_rag_chain, get_llm, run_chain
+from config import MAX_ISSUE_CHARS, MAX_QUESTION_CHARS, MAX_REVIEW_FILES, MAX_SNIPPET_CHARS
 from utils.helpers import load_prompt
 
 
@@ -145,6 +146,11 @@ def _review(prompt_template: str, code: str, filename: str,
     Core review / fix function.
     Runs static analysis, calls the LLM, then post-processes the output.
     """
+    if len(code) > MAX_SNIPPET_CHARS:
+        raise ValueError(
+            f"Code is too large to review at once (limit {MAX_SNIPPET_CHARS:,} "
+            "characters). Split it into smaller files/snippets."
+        )
     static = analyze(code, filename)
 
     # For fix tab only: if Python is clean, skip LLM entirely
@@ -192,6 +198,8 @@ def review_code(retriever, code_snippet: str, filename: str = "snippet.py") -> d
 
 def fix_code(retriever, code_snippet: str, issue_description: str = "",
              filename: str = "snippet.py") -> dict:
+    if len(issue_description) > MAX_ISSUE_CHARS:
+        raise ValueError(f"Issue description is too long (limit {MAX_ISSUE_CHARS:,} characters).")
     prompt_template = load_prompt("fix_prompt.txt")
     hint = f"Known issue: {issue_description}\n\n" if issue_description else ""
     return _review(prompt_template, code_snippet, filename,
@@ -201,7 +209,7 @@ def fix_code(retriever, code_snippet: str, issue_description: str = "",
 def review_all_files(retriever, docs: list) -> list:
     prompt_template = load_prompt("review_prompt.txt")
     results = []
-    for doc in docs:
+    for doc in docs[:MAX_REVIEW_FILES]:  # quota guard: 1 LLM call per file
         filename = doc.metadata.get("source", "unknown")
         try:
             res = _review(prompt_template, doc.page_content, filename,
@@ -219,12 +227,15 @@ def review_all_files(retriever, docs: list) -> list:
                 "result": "",
                 "source_documents": [],
                 "static_analysis": None,
-                "error": str(e),
+                # Never surface raw provider errors (may contain URLs/keys).
+                "error": "Review failed for this file. Please try again.",
             })
     return results
 
 
 def ask_about_code(retriever, question: str) -> dict:
+    if len(question) > MAX_QUESTION_CHARS:
+        raise ValueError(f"Question is too long (limit {MAX_QUESTION_CHARS:,} characters).")
     prompt_template = load_prompt("qa_prompt.txt")
     chain = build_rag_chain(retriever, prompt_template)
     return run_chain(chain, question)
