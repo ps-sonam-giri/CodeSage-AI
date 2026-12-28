@@ -166,6 +166,8 @@ def _apply_python_fixes(lines: list, errors: list, warns: list) -> tuple[list, l
 
         # ── Java-style type declarations ──────────────────────────────────────
         if etype == "SyntaxError" and lineno:
+            if ("expected an indented block" in msg or "indent" in msg.lower()) and 1<=lineno<=len(lines) and lines[lineno-1].strip() and not lines[lineno-1].startswith((' ','\t')):
+                lines[lineno-1]='    '+lines[lineno-1]; changes.append(f"- Line {lineno}: indented block body"); continue
             new_lines, ch = _fix_line(lines, lineno,
                                       lambda ln: _JAVA_TYPE_RE.sub(r'\1\3', ln))
             if ch:
@@ -238,6 +240,11 @@ def _apply_python_fixes(lines: list, errors: list, warns: list) -> tuple[list, l
             if ch:
                 lines = new_lines
                 changes.append(f"- {ch} — replaced literal division by zero")
+            elif re.search(r"division by '(\w+)'", msg):
+                var=re.search(r"division by '(\w+)'",msg).group(1)
+                def _guard(ln,v=var): return re.sub(r'([\w\)\]]+)\s*/\s*'+v+r'\b', r'(\1 / '+v+r' if '+v+r' != 0 else 0)', ln)
+                lines,ch=_fix_line(lines,lineno,_guard)
+                if ch: changes.append(f"- {ch} — guarded division by `{var}`")
             else:
                 # Call-site: func(..., 0) where a parameter is the divisor.
                 # Add a guard inside the function definition.
@@ -257,6 +264,21 @@ def _apply_python_fixes(lines: list, errors: list, warns: list) -> tuple[list, l
                                 changes.append(f"- Line {i+1}: added zero-division guard for `{divisor}` in `{fname}`")
                             break
 
+        elif etype=="IndexError" and lineno:
+            m=re.search(r"list '(\w+)' has length (\d+), index (-?\d+)",msg)
+            if m:
+                name,ln=m.group(1),int(m.group(2))
+                def _idx(line,n=name,l=ln): return re.sub(r'\b'+n+r'\[-?\d+\]', f"{n}[{l-1}]",line)
+                lines,ch=_fix_line(lines,lineno,_idx)
+                if ch: changes.append(f"- {ch} — clamped index to last element")
+        elif etype=="NameError" and lineno:
+            m=re.search(r"name '(\w+)' is not defined",msg)
+            if m and not any(re.match(rf"^{m.group(1)}\s*=",l) for l in lines):
+                lines=[f"{m.group(1)} = None  # FIX: was undefined, set a real value"]+lines
+                changes.append(f"- Line 1: defined `{m.group(1)} = None` (was undefined)")
+        elif etype=="SyntaxError" and lineno and ("expected an indented block" in msg or "indent" in msg.lower()):
+            if 1<=lineno<=len(lines) and lines[lineno-1].strip() and not lines[lineno-1].startswith((' ','\t')):
+                lines[lineno-1]='    '+lines[lineno-1]; changes.append(f"- Line {lineno}: indented block body")
     # ── Unused imports ────────────────────────────────────────────────────────
     unused_lines = set()
     for w in warns:
@@ -350,7 +372,11 @@ def _fix_c(code: str, errors: list, warns: list) -> tuple[str, list[str]]:
                 if not stripped.endswith((";", "{", "}", ",")):
                     return stripped + ";"
                 return ln
-            lines, ch = _fix_line(lines, lineno, _add_semi)
+            def _inline_semi(ln):
+                return re.sub(r'(\b(?:int|float|double|char|long|short|unsigned)\s+\w+\s*=\s*[^;{}]+?)\s+(?=(?:printf|scanf|return|std::|cout)\b)', r'\1; ', ln)
+            lines, ch = _fix_line(lines, lineno, _inline_semi)
+            if not ch:
+                lines, ch = _fix_line(lines, lineno, _add_semi)
             if ch:
                 changes.append(f"- {ch} — added missing semicolon")        # ── Header typos ──────────────────────────────────────────────────────
         elif etype == "SpellingError" and lineno:
@@ -387,7 +413,33 @@ def _fix_c(code: str, errors: list, warns: list) -> tuple[str, list[str]]:
                 lines, ch = _fix_line(lines, lineno, _fix_var)
                 if ch:
                     changes.append(f"- {ch} — renamed `{wrong}` → `{correct}` (digit-suffix typo)")
+            else:
+                m2=re.search(r'`(\w+)`',msg)
+                if m2 and not any(f"int {m2.group(1)}" in l for l in lines):
+                    for i,l in enumerate(lines):
+                        if 'main' in l and '{' in l:
+                            lines[i]=l.replace('{',f'{{ int {m2.group(1)} = 0; /* FIX: was undefined */',1); break
+                    else: lines=[f"int {m2.group(1)} = 0; /* FIX: was undefined */"]+lines
+                    changes.append(f"- Declared `int {m2.group(1)} = 0;` (was undefined)")
 
+        elif etype=="ZeroDivisionError" and lineno:
+            m=re.search(r'divisor `(\w+)`',msg)
+            if m:
+                var=m.group(1)
+                def _dz(ln,v=var):
+                    if v=='0': return re.sub(r'/\s*0\b','/ 1 /* FIX: was division by 0 */',ln)
+                    return re.sub(r'([\w\)]+)\s*/\s*'+v+r'\b', r'('+v+r' == 0 ? 0 : \1 / '+v+r')',ln)
+                lines,ch=_fix_line(lines,lineno,_dz)
+                if ch: changes.append(f"- {ch} — guarded division by zero")
+        elif etype=="UndefinedVariable" and lineno and 'did you mean' not in msg:
+            m=re.search(r'`(\w+)`',msg)
+            if m and not any(f"int {m.group(1)}" in l for l in lines):
+                # declare inside main if present else top after includes
+                for i,l in enumerate(lines):
+                    if 'main' in l and '{' in l:
+                        lines[i]=l.replace('{',f'{{ int {m.group(1)} = 0; /* FIX: was undefined */',1); break
+                else: lines=[f"int {m.group(1)} = 0; /* FIX: was undefined */"]+lines
+                changes.append(f"- Declared `int {m.group(1)} = 0;` (was undefined)")
         # ── Repeated-char typo (e.g. mainnnnn → main) ────────────────────────
         elif etype == "SpellingError" and "should be" in msg and lineno:
             m = re.search(r'`(\w+)` should be `(\w+)`', msg)
@@ -539,6 +591,11 @@ def _fix_java(code: str, errors: list, warns: list) -> tuple[str, list[str]]:
                         f"- Line {lineno}: replaced literal division by zero "
                         f"with division by 1")
 
+        elif etype=="UndefinedVariable":
+            m=re.search(r'`(\w+)`',msg)
+            if m and f"int {m.group(1)}" not in code:
+                code=code.replace('System.out.print',f'int {m.group(1)} = 0; System.out.print',1)
+                changes.append(f"- Declared `int {m.group(1)} = 0;` (was undefined)")
         # ── Spelling typos ────────────────────────────────────────────────
         elif etype == "SpellingError":
             m = re.search(r'`([^`]+)` should be `([^`]+)`', msg)
@@ -614,6 +671,19 @@ def _fix_js(code: str, errors: list, warns: list) -> tuple[str, list[str]]:
                 lines.append("}" * diff)
                 changes.append(f"- Added {diff} missing closing brace(s)")
 
+        elif etype=="UndefinedVariable" and lineno:
+            m=re.search(r'`(\w+)`',msg)
+            if m and not any(f"let {m.group(1)}" in l for l in lines):
+                lines=[f"let {m.group(1)} = null; // FIX: was undefined"]+lines
+                changes.append(f"- Defined `let {m.group(1)} = null;` (was undefined)")
+        elif etype=="TypeError" and lineno:
+            def _typefix(ln):
+                m=re.search(r":\s*(number|string|boolean)\s*=\s*('[^']*'|\"[^\"]*\"|\d+(?:\.\d+)?|true|false)",ln)
+                if not m: return ln
+                typ=m.group(1); repl={'number':'0','string':"''",'boolean':'false'}[typ]
+                return ln[:m.start()]+f": {typ} = {repl}"+ln[m.end():]+" // FIX: type mismatch"
+            lines,ch=_fix_line(lines,lineno,_typefix)
+            if ch: changes.append(f"- {ch} — fixed type mismatch")
         elif etype == "SyntaxError" and "parenthes" in msg.lower():
             diff = code.count("(") - code.count(")")
             if diff > 0:

@@ -414,6 +414,8 @@ def _analyze_python(code: str) -> dict:
                         self.list_lengths[t.id] = len(node.value.elts)
                     if isinstance(node.value, ast.Constant) and node.value.value == 0:
                         self.can_be_zero.add(t.id)
+                    elif isinstance(node.value, ast.Constant):
+                        self.can_be_zero.discard(t.id)
             self.generic_visit(node)
 
         def visit_Name(self, node):
@@ -429,6 +431,23 @@ def _analyze_python(code: str) -> dict:
                         "message": "ZeroDivisionError: division by the literal 0",
                         "type": "ZeroDivisionError",
                     })
+                elif isinstance(node.right, ast.Name) and node.right.id in self.can_be_zero and (node.lineno>len(lines) or ('if '+node.right.id+' != 0' not in lines[node.lineno-1] and node.right.id+' != 0' not in lines[node.lineno-1])):
+                    errors.append({
+                        "line": node.lineno,
+                        "message": f"ZeroDivisionError: division by '{node.right.id}' which is assigned 0",
+                        "type": "ZeroDivisionError",
+                    })
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node):
+            if isinstance(node.value, ast.Name) and node.value.id in self.list_lengths:
+                idx=None
+                if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value,int): idx=node.slice.value
+                elif isinstance(node.slice, ast.UnaryOp) and isinstance(node.slice.op, ast.USub) and isinstance(node.slice.operand, ast.Constant): idx=-node.slice.operand.value
+                if idx is not None:
+                    ln=self.list_lengths[node.value.id]
+                    if idx>=ln or idx<-ln:
+                        errors.append({"line":node.lineno,"message":f"IndexError: list '{node.value.id}' has length {ln}, index {idx} out of range","type":"IndexError"})
             self.generic_visit(node)
 
         def visit_While(self, node):
@@ -1004,6 +1023,12 @@ def _java_text_checks(code: str) -> tuple:
                         "type": "ArithmeticException",
                     })
 
+    # Undefined variable used as a bare println/print argument
+    declared=set(re.findall(r'\b(?:'+_JAVA_TYPES+r')\s+([A-Za-z_$][\w$]*)', stripped))
+    declared|=set(re.findall(r'\b[A-Za-z_$][\w$\[\]]*\s+([A-Za-z_$][\w$]*)\s*[,)]', stripped))
+    for m in re.finditer(r'System\.out\.print(?:ln)?\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', stripped):
+        if m.group(1) not in declared and m.group(1) not in ('true','false','null'):
+            errors.append({"line":line_of(m.start()),"message":f"Undefined variable `{m.group(1)}` — cannot find symbol","type":"UndefinedVariable"})
     # ── Common Java typos (on stripped code: not inside strings) ─────────
     java_typos = {
         "Sytem": "System", "Sytsem": "System",
@@ -1068,6 +1093,22 @@ def _analyze_js(code: str, ext: str) -> dict:
                     "type": "SpellingError",
                 })
 
+    # Undefined bare identifier in console.log(...)
+    declared=set(re.findall(r'\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)', code))
+    for m in re.finditer(r'function\s*\w*\s*\(([^)]*)\)', code):
+        for part in m.group(1).split(','):
+            nm=re.match(r'\s*([A-Za-z_$][\w$]*)',part)
+            if nm: declared.add(nm.group(1))
+    for m in re.finditer(r'console\.log\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', code):
+        if m.group(1) not in declared and m.group(1) not in ('true','false','null','undefined','NaN'):
+            errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"ReferenceError: `{m.group(1)}` is not defined","type":"UndefinedVariable"})
+    # TypeScript literal type mismatch
+    if ext=='.ts':
+        for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(number|string|boolean)\s*=\s*('[^']*'|\"[^\"]*\"|\d+(?:\.\d+)?|true|false)", code):
+            typ,val=m.group(2),m.group(3)
+            actual='string' if val[0] in '\'"' else 'boolean' if val in ('true','false') else 'number'
+            if actual!=typ:
+                errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"TypeError: Type '{actual}' is not assignable to type '{typ}' for `{m.group(1)}`","type":"TypeError"})
     return _build_result(lang, errors, warnings)
 
 
@@ -1303,6 +1344,24 @@ def _analyze_c(code: str, ext: str) -> dict:
                         "type": "UndefinedVariable",
                     })
 
+        # Inline missing semicolon: declaration jammed with next statement
+        for m in re.finditer(r'\b(?:int|float|double|char|long|short|unsigned)\s+\w+\s*=\s*[^;{}]+?\s+(?=(?:printf|scanf|return|std::|cout)\b)', code):
+            if not any(e.get('line')==code.count(chr(10),0,m.start())+1 and 'semicolon' in e.get('message','') for e in errors):
+                errors.append({"line":code.count(chr(10),0,m.start())+1,"message":"Missing semicolon: declaration followed by another statement","type":"SyntaxError"})
+        # Division by zero var/literal
+        zero=set(re.findall(r'\b(?:int|long|short)\s+(\w+)\s*=\s*0\s*;',code))
+        for m in re.finditer(r'/\s*(0|\w+)\b',code):
+            if re.search(r'\b'+re.escape(m.group(1))+r'\s*==\s*0\s*\?', code[max(0,m.start()-40):m.start()]): continue
+            if m.group(1)=='0' or m.group(1) in zero:
+                errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"Division by zero: divisor `{m.group(1)}`","type":"ZeroDivisionError"})
+        # Undefined in printf args / cout
+        decl=set(re.findall(r'\b(?:int|float|double|char|long|short|unsigned|auto|string|bool)\s+(\w+)',code))
+        for m in re.finditer(r'printf\s*\([^)]*,\s*([A-Za-z_]\w*)\s*\)',code):
+            if m.group(1) not in decl:
+                errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"Undefined variable `{m.group(1)}`","type":"UndefinedVariable"})
+        for m in re.finditer(r'(?:std::)?cout\s*<<\s*([A-Za-z_]\w*)\s*(?:;|<<)',code):
+            if m.group(1) not in decl and m.group(1) not in ('endl','std'):
+                errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"Undefined variable `{m.group(1)}`","type":"UndefinedVariable"})
     return _build_result(lang, errors, warnings)
 
 
