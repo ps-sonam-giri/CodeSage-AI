@@ -42,15 +42,37 @@ class HashingEmbeddings(Embeddings):
         return self._embed(text)
 
 
+class _FallbackEmbeddings(Embeddings):
+    """Try primary embeddings; fall back to hashing on any API error."""
+    def __init__(self, primary):
+        self.primary = primary
+        self.fallback = HashingEmbeddings()
+        self._failed = False
+    def embed_documents(self, texts):
+        if not self._failed:
+            try:
+                return self.primary.embed_documents(texts)
+            except Exception:
+                self._failed = True
+        return self.fallback.embed_documents(texts)
+    def embed_query(self, text):
+        if not self._failed:
+            try:
+                return self.primary.embed_query(text)
+            except Exception:
+                self._failed = True
+        return self.fallback.embed_query(text)
+
+
 def get_embeddings():
     provider = llm_provider()
     if provider == "gemini":
         from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-        return GoogleGenerativeAIEmbeddings(
+        return _FallbackEmbeddings(GoogleGenerativeAIEmbeddings(
             model=GEMINI_EMBEDDING_MODEL,
             google_api_key=get_gemini_api_key(),
-        )
+        ))
     if provider == "ollama":
         from langchain_ollama import OllamaEmbeddings
 
