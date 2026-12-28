@@ -91,6 +91,238 @@ def _detect_language(code: str) -> str:
 
 # ── Python ──────────────────────────────────────────────────────────────────
 
+_PY_MODULE_GLOBALS = {
+    "__name__", "__file__", "__doc__", "__package__", "__loader__",
+    "__spec__", "__builtins__", "__cached__", "__annotations__",
+}
+_PY_TYPOS = {
+    "pint", "pritn", "prnt", "printf", "println", "retrun", "reutrn",
+    "retun", "improt", "imoprt", "clss", "calss", "dfe", "deff",
+    "ture", "flase", "noen", "lne", "lenn", "ragne", "raange",
+    "whlie", "whil",
+}
+
+
+def _py_bound_names(body) -> set:
+    """Names bound directly in a scope body (nested scopes excluded)."""
+    bound = set()
+
+    def add_target(target):
+        if isinstance(target, ast.Name):
+            bound.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for el in target.elts:
+                add_target(el)
+        elif isinstance(target, ast.Starred):
+            add_target(target.value)
+
+    def visit(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            return  # nested scope: its internals are not bound here
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Comprehension targets live in the comprehension's own scope;
+            # only a walrus inside leaks into the containing scope (PEP 572).
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.add(node.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.MatchAs,)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for stmt in body:
+        visit(stmt)
+    return bound
+
+
+def _py_undefined_name_errors(tree) -> list:
+    """Scope-aware undefined-name (NameError) check.
+
+    Module/class bodies are checked sequentially (use-before-assignment is a
+    real NameError there); function bodies may reference globals and enclosing
+    locals defined anywhere in those scopes, since they run at call time.
+    """
+    import builtins as _builtins
+    import difflib
+
+    builtin_names = set(dir(_builtins)) | _PY_MODULE_GLOBALS
+    module_all = _py_bound_names(tree.body)
+    star_import = any(
+        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+        for n in ast.walk(tree)
+    )
+    errors = []
+    reported = set()
+
+    class Scope(set):
+        def __init__(self, *a, kind="function"):
+            super().__init__(*a)
+            self.kind = kind
+            self.wildcard = False
+
+    def report(name, lineno, visible):
+        if name in _PY_TYPOS:  # already reported as a spelling error
+            return
+        if (name, lineno) in reported:
+            return
+        reported.add((name, lineno))
+        close = difflib.get_close_matches(name, sorted(visible), n=1, cutoff=0.7)
+        hint = f" — did you mean `{close[0]}`?" if close else ""
+        errors.append({
+            "line": lineno,
+            "message": f"NameError: name '{name}' is not defined{hint}",
+            "type": "NameError",
+        })
+
+    def check_load(name, lineno, scopes):
+        # scopes: list of sets, innermost last; None = star-import wildcard
+        if name in builtin_names:
+            return
+        visible = set()
+        for scope in scopes:
+            if scope is None or getattr(scope, "wildcard", False):
+                return
+            visible |= scope
+        if name not in visible:
+            report(name, lineno, visible | builtin_names)
+
+    def walk(node, scopes, sequential):
+        """scopes[-1] is the current scope; if sequential, assignments add to
+        it as we go (module/class), otherwise it is pre-collected (function)."""
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                check_load(node.id, node.lineno, scopes)
+            elif sequential and isinstance(node.ctx, ast.Store):
+                scopes[-1].add(node.id)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                walk(dec, scopes, sequential)
+            walk(node.args, scopes, sequential)  # defaults/annotations
+            if node.returns:
+                walk(node.returns, scopes, sequential)
+            if sequential:
+                scopes[-1].add(node.name)
+            params = {a.arg for a in
+                      list(node.args.posonlyargs) + list(node.args.args)
+                      + list(node.args.kwonlyargs)}
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+            fn_scope = Scope(params | _py_bound_names(node.body))
+            # Deferred body: module globals count wherever they are defined;
+            # class scope is not visible inside methods.
+            outer = [Scope(module_all, kind="module")] + [s for s in scopes[1:] if getattr(s, "kind", None) != "class"]
+            if star_import:
+                outer.append(None)
+            for stmt in node.body:
+                walk(stmt, outer + [fn_scope], sequential=False)
+            return
+        if isinstance(node, ast.Lambda):
+            walk(node.args, scopes, sequential)
+            params = {a.arg for a in
+                      list(node.args.posonlyargs) + list(node.args.args)
+                      + list(node.args.kwonlyargs)}
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+            walk(node.body, scopes + [Scope(params)], sequential=False)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                walk(dec, scopes, sequential)
+            for base in node.bases:
+                walk(base, scopes, sequential)
+            for kw in node.keywords:
+                walk(kw, scopes, sequential)
+            if sequential:
+                scopes[-1].add(node.name)
+            class_scope = Scope(kind="class")
+            for stmt in node.body:
+                walk(stmt, scopes + [class_scope], sequential=True)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_scope = Scope(kind="comprehension")
+            for i, gen in enumerate(node.generators):
+                # Outermost iterable is evaluated in the enclosing scope.
+                walk(gen.iter, scopes if i == 0 else scopes + [comp_scope],
+                     sequential=False)
+                for n in ast.walk(gen.target):
+                    if isinstance(n, ast.Name):
+                        comp_scope.add(n.id)
+                for cond in gen.ifs:
+                    walk(cond, scopes + [comp_scope], sequential=False)
+            if isinstance(node, ast.DictComp):
+                walk(node.key, scopes + [comp_scope], sequential=False)
+                walk(node.value, scopes + [comp_scope], sequential=False)
+            else:
+                walk(node.elt, scopes + [comp_scope], sequential=False)
+            return
+        if isinstance(node, ast.AugAssign):
+            # Target is read before it is written.
+            if isinstance(node.target, ast.Name):
+                check_load(node.target.id, node.target.lineno, scopes)
+            else:
+                walk(node.target, scopes, sequential)
+            walk(node.value, scopes, sequential)
+            if sequential and isinstance(node.target, ast.Name):
+                scopes[-1].add(node.target.id)
+            return
+        if isinstance(node, ast.AnnAssign):
+            walk(node.annotation, scopes, sequential)
+            if node.value is not None:
+                walk(node.value, scopes, sequential)
+                walk(node.target, scopes, sequential)
+            elif not isinstance(node.target, ast.Name):
+                walk(node.target, scopes, sequential)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if sequential:
+                for alias in node.names:
+                    if alias.name == "*":
+                        scopes[-1].wildcard = True
+                    else:
+                        scopes[-1].add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.type:
+                walk(node.type, scopes, sequential)
+            if sequential and node.name:
+                scopes[-1].add(node.name)
+            for stmt in node.body:
+                walk(stmt, scopes, sequential)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child, scopes, sequential)
+
+    module_scope = Scope(kind="module")
+    for stmt in tree.body:
+        walk(stmt, [module_scope], sequential=True)
+    return errors
+
+
 def _analyze_python(code: str) -> dict:
     errors = []
     warnings = []
@@ -301,6 +533,12 @@ def _analyze_python(code: str) -> dict:
             'type': 'SyntaxError',
         }], warnings)
 
+    # 2b. Undefined names (scope-aware NameError check)
+    try:
+        errors.extend(_py_undefined_name_errors(tree))
+    except RecursionError:
+        pass
+
     # 3. Spell-check known built-in names in each line
     builtins = {
         "print", "input", "range", "len", "int", "str", "float", "list",
@@ -360,9 +598,51 @@ def _analyze_python(code: str) -> dict:
 
 # ── Java ────────────────────────────────────────────────────────────────────
 
+def _strip_java_comments_strings(code: str) -> str:
+    """Blank out comments and string/char/text-block literals, preserving
+    length and newlines so positions/line numbers stay accurate."""
+    out = list(code)
+    i, n = 0, len(code)
+
+    def blank(start, end):
+        for j in range(start, min(end, n)):
+            if out[j] != "\n":
+                out[j] = " "
+
+    while i < n:
+        if code.startswith("//", i):
+            end = code.find("\n", i)
+            end = n if end == -1 else end
+            blank(i, end)
+            i = end
+        elif code.startswith("/*", i):
+            end = code.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            blank(i, end)
+            i = end
+        elif code.startswith('"""', i):
+            end = code.find('"""', i + 3)
+            end = n if end == -1 else end + 3
+            blank(i, end)
+            i = end
+        elif code[i] in ('"', "'"):
+            quote = code[i]
+            j = i + 1
+            while j < n and code[j] != quote and code[j] != "\n":
+                if code[j] == "\\":
+                    j += 1
+                j += 1
+            blank(i, min(j + 1, n))
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _analyze_java(code: str) -> dict:
     errors = []
     warnings = []
+    text_errors, text_warnings = _java_text_checks(code)
 
     # Compiling untrusted code is opt-in (local only); text checks otherwise.
     javac_available = False
@@ -378,27 +658,22 @@ def _analyze_java(code: str) -> dict:
         javac_available = False
 
     if javac_available:
-        # Write to temp file and compile
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Extract class name for filename
             match = re.search(r'public\s+class\s+(\w+)', code)
             classname = match.group(1) if match else "TempClass"
             filepath = os.path.join(tmpdir, f"{classname}.java")
-
             with open(filepath, "w", encoding="utf-8") as f:
                 f.write(code)
-
             try:
                 result = subprocess.run(
                     ["javac", filepath],
                     capture_output=True, text=True, timeout=15
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired):
-                return _build_result("Java", *_java_text_checks(code))
+                return _build_result("Java", text_errors, text_warnings)
 
             if result.returncode != 0:
                 for line in result.stderr.splitlines():
-                    # Parse javac error format: "File.java:LINE: error: MSG"
                     m = re.match(r'.+:(\d+):\s*(error|warning):\s*(.+)', line)
                     if m:
                         lineno = int(m.group(1))
@@ -408,43 +683,328 @@ def _analyze_java(code: str) -> dict:
                             errors.append({"line": lineno, "message": msg, "type": "CompileError"})
                         else:
                             warnings.append({"line": lineno, "message": msg})
+            # javac cannot see runtime division-by-zero; keep those text
+            # findings either way. Other text findings defer to javac.
+            errors.extend(e for e in text_errors if e["type"] == "ArithmeticException")
+            warnings.extend(text_warnings)
     else:
-        # javac not available — do basic text checks
-        errors, warnings = _java_text_checks(code)
+        errors, warnings = text_errors, text_warnings
 
     return _build_result("Java", errors, warnings)
 
 
+_JAVA_TYPES = (
+    r'(?:byte|short|int|long|float|double|boolean|char|String|var|'
+    r'[A-Z][\w$]*(?:\s*\.\s*[A-Z][\w$]*)*)'
+    r'(?:\s*<[^;{}()]*>)?(?:\s*\[\s*\])*'
+)
+
+
+def _java_statement_needing_semicolon(segment: str):
+    """Return the statement text if `segment` (text between ; { } delimiters)
+    is a statement that requires a terminating semicolon, else None."""
+    s = segment.strip()
+    if not s:
+        return None
+    # Strip leading annotations and labels.
+    while True:
+        m = re.match(r'@[\w$.]+(\s*\([^()]*\))?\s*', s)
+        if m:
+            s = s[m.end():].strip()
+            continue
+        m = re.match(r'(case\s+[^:]+|default|[A-Za-z_$][\w$]*)\s*:\s*', s)
+        if m and not s.startswith(("http",)):
+            # A label only if what follows is not a ternary continuation.
+            s = s[m.end():].strip()
+            continue
+        break
+    if not s:
+        return None
+    # Strip control-flow headers: `if (x) stmt`, `else stmt`, `for (...) stmt`
+    while True:
+        m = re.match(r'(if|for|while|switch|catch|synchronized)\s*\(', s)
+        if m:
+            depth = 0
+            for i in range(m.end() - 1, len(s)):
+                if s[i] == "(":
+                    depth += 1
+                elif s[i] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        s = s[i + 1:].strip()
+                        break
+            else:
+                return None  # unbalanced header; reported separately
+            continue
+        m = re.match(r'(else|do|try|finally)\b\s*', s)
+        if m:
+            s = s[m.end():].strip()
+            continue
+        break
+    if not s:
+        return None
+    # Declarations of types/methods/constructors need no semicolon here
+    # (their body brace or the class-closing brace follows).
+    if re.match(r'(public|private|protected|static|final|abstract|sealed|'
+                r'non-sealed|strictfp|\s)*'
+                r'(class|interface|enum|record|@interface)\b', s):
+        return None
+    if re.match(r'(package|import)\b', s):
+        return s
+    # Method/constructor declaration: modifiers? type name(params) throws?
+    if ("=" not in s.split("(", 1)[0] and
+            re.match(r'(public|private|protected|static|final|abstract|'
+                     r'synchronized|native|default|\s)*'
+                     r'(<[^>]*>\s*)?' + _JAVA_TYPES + r'\s+[A-Za-z_$][\w$]*\s*'
+                     r'\([^()]*\)\s*(throws\s+[\w$.,\s]+)?$', s)):
+        return None
+    if re.match(r'(public|private|protected)\s+[A-Z][\w$]*\s*\([^()]*\)'
+                r'\s*(throws\s+[\w$.,\s]+)?$', s):
+        return None  # constructor declaration
+    if s.endswith(("=", "+", "-", "*", "/", "%", ",", ".", "?", ":", "->",
+                   "::", "&", "|", "<", ">", "(", "[")):
+        return None  # expression continues on the next segment/line
+    # Statements that require a semicolon.
+    if re.match(r'(return|throw|yield|assert)\b', s):
+        return s
+    if re.match(r'(break|continue)(\s+[A-Za-z_$][\w$]*)?$', s):
+        return s
+    if re.match(r'(final\s+)?' + _JAVA_TYPES +
+                r'\s+[A-Za-z_$][\w$]*(\s*\[\s*\])*\s*(=|,|$)', s):
+        return s  # variable/field declaration
+    if re.match(r'[A-Za-z_$][\w$.]*(\s*\[[^\]]*\])?\s*'
+                r'(\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|=(?!=))', s):
+        return s  # assignment / increment
+    if re.match(r'(\+\+|--)\s*[A-Za-z_$][\w$.]*$', s):
+        return s
+    if s.endswith(")") and re.match(
+            r'(new\s+)?[A-Za-z_$][\w$.]*\s*(<[^>]*>)?\s*\(', s):
+        return s  # method/constructor call statement
+    return None
+
+
 def _java_text_checks(code: str) -> tuple:
-    """Basic Java checks without javac."""
+    """Java checks without javac: missing semicolons (including inline and
+    before closing braces), division by zero, unbalanced delimiters, typos."""
     errors = []
     warnings = []
-    lines = code.splitlines()
+    stripped = _strip_java_comments_strings(code)
 
-    # Check missing semicolons on statement lines
-    statement_pattern = re.compile(
-        r'^\s*(int|long|double|float|boolean|String|char|byte|short)\s+\w+'
-        r'|^\s*\w+\s*[\+\-\*\/]?=\s*.+'
-        r'|^\s*(return|throw|break|continue|System\.)'
-    )
-    brace_depth = 0
-    for lineno, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("*"):
-            continue
-        brace_depth += stripped.count("{") - stripped.count("}")
-        # Statement line that doesn't end with ; { } or is not a comment/annotation
-        if (statement_pattern.match(line) and
-                not stripped.endswith((";", "{", "}", "*/")) and
-                not stripped.startswith("@") and
-                not stripped.startswith("//")):
+    def line_of(pos):
+        return stripped.count("\n", 0, pos) + 1
+
+    # ── Unbalanced braces / parentheses / brackets ────────────────────────
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closers = {v: k for k, v in pairs.items()}
+    stack = []  # (char, pos)
+    mismatch_reported = set()
+    for pos, ch in enumerate(stripped):
+        if ch in pairs:
+            stack.append((ch, pos))
+        elif ch in closers:
+            if stack and stack[-1][0] == closers[ch]:
+                stack.pop()
+            elif ch not in mismatch_reported:
+                mismatch_reported.add(ch)
+                errors.append({
+                    "line": line_of(pos),
+                    "message": f"Mismatched '{ch}': no matching '{closers[ch]}' before it",
+                    "type": "SyntaxError",
+                })
+    for ch, pos in stack:
+        if ch not in mismatch_reported:
+            mismatch_reported.add(ch)
+            count = sum(1 for c, _ in stack if c == ch)
             errors.append({
-                "line": lineno,
-                "message": f"Possible missing semicolon: `{stripped}`",
+                "line": line_of(pos),
+                "message": (f"Mismatched '{ch}': {count} unclosed "
+                            f"'{ch}' (missing '{pairs[ch]}')"),
                 "type": "SyntaxError",
             })
 
-    # Common Java typos
+    # ── Missing semicolons ────────────────────────────────────────────────
+    # Split into segments at ; { } that sit outside parentheses (so for-loop
+    # headers stay intact). A statement segment ending at } or EOF, instead
+    # of ;, is missing its semicolon — this catches one-liners such as
+    # `... System.out.println(a/b) } }`.
+    segments = []  # (text, start_pos, delimiter)
+    start = 0
+    paren_depth = 0
+    for pos, ch in enumerate(stripped):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch in ";{}" and paren_depth == 0:
+            segments.append((stripped[start:pos], start, ch))
+            start = pos + 1
+    segments.append((stripped[start:], start, ""))
+
+    semi_flagged = set()
+    for text, seg_start, delim in segments:
+        stmt = _java_statement_needing_semicolon(text)
+        if stmt and delim != ";":
+            # Line of the statement itself, not of leading whitespace/headers.
+            offset = text.find(stmt[:40]) if stmt[:40] in text else 0
+            lineno = line_of(seg_start + max(offset, 0))
+            key = (lineno, stmt[:80])
+            if key not in semi_flagged:
+                semi_flagged.add(key)
+                errors.append({
+                    "line": lineno,
+                    "message": f"Missing semicolon: `{stmt[:200]}`",
+                    "type": "SyntaxError",
+                })
+            continue
+        if delim == ";":
+            # Two statements jammed into one segment: `int a=10 int b=0;`,
+            # `foo() bar();`, `a=1 b=2;` — the first is missing its ';'.
+            flat = text.strip()
+            juxtaposed = None
+            m = re.search(r'\S\s+(?=(?:final\s+)?' + _JAVA_TYPES +
+                          r'\s+[A-Za-z_$][\w$]*\s*(=|,))', flat)
+            if m and not re.match(r'(for|if|while|switch|catch)\b', flat):
+                juxtaposed = flat[:m.start() + 1].strip()
+            else:
+                call = re.match(r'(new\s+)?[A-Za-z_$][\w$.]*\s*\(', flat)
+                if call:
+                    depth = 0
+                    for i in range(call.end() - 1, len(flat)):
+                        if flat[i] == "(":
+                            depth += 1
+                        elif flat[i] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                rest = flat[i + 1:].strip()
+                                # Allow chained calls: foo().bar()
+                                while rest.startswith("."):
+                                    chain = re.match(r'\.\s*[A-Za-z_$][\w$]*\s*\(', rest)
+                                    if not chain:
+                                        break
+                                    d = 0
+                                    for j in range(chain.end() - 1, len(rest)):
+                                        if rest[j] == "(":
+                                            d += 1
+                                        elif rest[j] == ")":
+                                            d -= 1
+                                            if d == 0:
+                                                rest = rest[j + 1:].strip()
+                                                break
+                                    else:
+                                        rest = ""
+                                if re.match(r'[A-Za-z_$][\w$.]*\s*(\(|\+=|-=|\*=|/=|%=|=(?!=))', rest):
+                                    juxtaposed = flat[:len(flat) - len(rest)].strip()
+                                break
+                if juxtaposed is None and re.match(
+                        r'(final\s+)?' + _JAVA_TYPES + r'\s+[A-Za-z_$]|'
+                        r'[A-Za-z_$][\w$.]*(\s*\[[^\]]*\])?\s*'
+                        r'(\+=|-=|\*=|/=|%=|=(?!=))', flat):
+                    # Declaration/assignment followed by a new statement:
+                    # `int a = 10\nSystem.out.println(a);`
+                    for m in re.finditer(
+                            r'(?<=[\w$\)\]])\s+(?=(?:System\.|return\b|throw\b|'
+                            r'[A-Za-z_$][\w$.]*\s*\())', flat):
+                        prefix = flat[:m.start() + 1]
+                        if prefix.count("(") == prefix.count(")"):
+                            juxtaposed = prefix.strip()
+                            break
+                if juxtaposed is None:
+                    m = re.search(r'(?<=[\w$\)\]])\s+(?=[A-Za-z_$][\w$.]*\s*'
+                                  r'(?:\+=|-=|\*=|/=|%=|=(?!=)))', flat)
+                    if m and not re.search(
+                            r'\b(byte|short|int|long|float|double|boolean|char|String|var)\s*$',
+                            flat[:m.start() + 1]):
+                        juxtaposed = flat[:m.start() + 1].strip()
+            if juxtaposed and _java_statement_needing_semicolon(juxtaposed):
+                offset = text.find(juxtaposed[:40])
+                lineno = line_of(seg_start + max(offset, 0))
+                key = (lineno, juxtaposed[:80])
+                if key not in semi_flagged:
+                    semi_flagged.add(key)
+                    errors.append({
+                        "line": lineno,
+                        "message": f"Missing semicolon: `{juxtaposed[:200]}`",
+                        "type": "SyntaxError",
+                    })
+
+    # ── Division / modulo by zero ─────────────────────────────────────────
+    # Track variables known to hold integer 0, in source order.
+    float_vars = set()
+    for m in re.finditer(r'\b(?:float|double)\s+([A-Za-z_$][\w$]*)', stripped):
+        float_vars.add(m.group(1))
+
+    events = []  # (pos, kind, match)
+    for m in re.finditer(
+            r'\b([A-Za-z_$][\w$]*)\s*(\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|=(?!=))',
+            stripped):
+        events.append((m.start(), "assign", m))
+    for m in re.finditer(r'(\+\+|--)\s*([A-Za-z_$][\w$]*)', stripped):
+        events.append((m.start(), "preinc", m))
+    for m in re.finditer(
+            r'(/=|%=|/(?![/=])|%(?!=))\s*(\()?\s*'
+            r'([A-Za-z_$][\w$]*|\d+(?:\.\d*)?[lLfFdD]?)\b', stripped):
+        events.append((m.start(), "divide", m))
+    # Early-return guard: if (b == 0) return/throw ...;  → b is safe after.
+    for m in re.finditer(
+            r'\bif\s*\(\s*([A-Za-z_$][\w$]*)\s*==\s*0\s*\)\s*'
+            r'(?:\{\s*)?(?:return|throw)\b', stripped):
+        events.append((m.start(), "guard", m))
+    events.sort(key=lambda e: e[0])
+
+    zero_vars = set()
+    div_flagged = set()
+    for pos, kind, m in events:
+        if kind == "guard":
+            zero_vars.discard(m.group(1))
+        elif kind == "preinc":
+            zero_vars.discard(m.group(2))
+        elif kind == "assign":
+            name, op = m.group(1), m.group(2)
+            if op == "=":
+                rest = stripped[m.end():m.end() + 40]
+                if re.match(r'\s*\(?\s*0+(?:\.0*)?[lL]?\s*\)?\s*(?=[;,\)\]}])', rest):
+                    if name not in float_vars:
+                        zero_vars.add(name)
+                else:
+                    zero_vars.discard(name)
+            elif op in ("++", "--"):
+                zero_vars.discard(name)
+            # compound assignments keep/unknown: leave zero state as-is
+        elif kind == "divide":
+            divisor = m.group(3)
+            lineno = line_of(pos)
+            if re.fullmatch(r'0+(?:\.0*)?[lL]?', divisor):
+                key = (lineno, "literal")
+                if key not in div_flagged:
+                    div_flagged.add(key)
+                    errors.append({
+                        "line": lineno,
+                        "message": ("ArithmeticException: division by zero "
+                                    "(literal `0` as divisor)"),
+                        "type": "ArithmeticException",
+                    })
+            elif divisor in zero_vars and divisor not in float_vars:
+                # Recognise an inline guard in the same statement:
+                # (b == 0 ? 0 : a / b), (b != 0 ? a / b : 0), b != 0 && a/b
+                stmt_start = max(stripped.rfind(";", 0, pos),
+                                 stripped.rfind("{", 0, pos),
+                                 stripped.rfind("}", 0, pos))
+                before = stripped[stmt_start + 1:pos]
+                if (re.search(rf'\b{re.escape(divisor)}\s*!=\s*0\s*(\?|&&)', before)
+                        or re.search(rf'\b{re.escape(divisor)}\s*==\s*0\s*\?[^:]*:', before)):
+                    continue
+                key = (lineno, divisor)
+                if key not in div_flagged:
+                    div_flagged.add(key)
+                    errors.append({
+                        "line": lineno,
+                        "message": (f"ArithmeticException: division by zero — "
+                                    f"variable `{divisor}` is assigned 0 and "
+                                    f"used as a divisor"),
+                        "type": "ArithmeticException",
+                    })
+
+    # ── Common Java typos (on stripped code: not inside strings) ─────────
     java_typos = {
         "Sytem": "System", "Sytsem": "System",
         "pubic": "public", "publc": "public",
@@ -453,7 +1013,7 @@ def _java_text_checks(code: str) -> tuple:
         "Stirng": "String", "Strign": "String",
         "pritnln": "println", "prtinln": "println",
     }
-    for lineno, line in enumerate(lines, 1):
+    for lineno, line in enumerate(stripped.splitlines(), 1):
         for typo, correct in java_typos.items():
             if typo in line:
                 errors.append({
@@ -462,6 +1022,7 @@ def _java_text_checks(code: str) -> tuple:
                     "type": "SpellingError",
                 })
 
+    errors.sort(key=lambda e: (e["line"] is None, e["line"] or 0))
     return errors, warnings
 
 

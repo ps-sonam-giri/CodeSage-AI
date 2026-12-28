@@ -48,16 +48,18 @@ def fix_code(code: str, filename: str, static: dict) -> tuple[str, list[str]]:
     if not errors and not warns:
         return code, []          # nothing to fix
 
-    if lang == "python" or ext == ".py":
-        return _fix_python(code, errors, warns)
-    elif lang == "c" or ext == ".c":
-        return _fix_c(code, errors, warns)
-    elif lang == "c++" or ext == ".cpp":
-        return _fix_c(code, errors, warns)
-    elif lang == "java" or ext == ".java":
+    # Language detected by static analysis wins over a misleading filename
+    # extension (e.g. Java pasted into a snippet.py box).
+    if lang == "java" or (not lang and ext == ".java"):
         return _fix_java(code, errors, warns)
-    elif lang in ("javascript", "typescript") or ext in (".js", ".ts"):
+    elif lang == "c" or (not lang and ext == ".c"):
+        return _fix_c(code, errors, warns)
+    elif lang == "c++" or (not lang and ext == ".cpp"):
+        return _fix_c(code, errors, warns)
+    elif lang in ("javascript", "typescript") or (not lang and ext in (".js", ".ts")):
         return _fix_js(code, errors, warns)
+    elif lang == "python" or ext == ".py":
+        return _fix_python(code, errors, warns)
     else:
         return code, ["⚠️ Automatic fixing not supported for this language yet."]
 
@@ -431,35 +433,147 @@ _JAVA_TYPOS = {
 
 
 def _fix_java(code: str, errors: list, warns: list) -> tuple[str, list[str]]:
-    lines   = _lines(code)
     changes = []
 
     for err in errors:
-        etype  = err.get("type", "")
-        msg    = err.get("message", "")
+        etype = err.get("type", "")
+        msg = err.get("message", "")
         lineno = err.get("line")
 
-        if etype == "SyntaxError" and "semicolon" in msg.lower() and lineno:
-            def _add_semi(ln):
-                s = ln.rstrip()
-                if not s.endswith((";", "{", "}")):
-                    return s + ";"
-                return ln
-            lines, ch = _fix_line(lines, lineno, _add_semi)
-            if ch:
-                changes.append(f"- {ch} — added missing semicolon")
+        # ── Missing semicolon (inline, before }, or juxtaposed) ──────────
+        if etype == "SyntaxError" and "semicolon" in msg.lower():
+            snippet_m = re.search(r'`(.*)`', msg, re.DOTALL)
+            inserted = False
+            if snippet_m:
+                snippet = snippet_m.group(1)
+                search_from = 0
+                while True:
+                    idx = code.find(snippet, search_from)
+                    if idx == -1:
+                        break
+                    end = idx + len(snippet)
+                    following = code[end:end + 30].lstrip()
+                    if not following.startswith(";"):
+                        code = code[:end] + ";" + code[end:]
+                        changes.append(
+                            f"- Line {lineno}: added missing semicolon after "
+                            f"`{snippet.strip()[:80]}`")
+                        inserted = True
+                        break
+                    search_from = end
+            if not inserted and lineno:
+                lines = _lines(code)
+                if 1 <= lineno <= len(lines):
+                    line = lines[lineno - 1]
+                    brace = line.find("}")
+                    if brace != -1 and not line[:brace].rstrip().endswith((";", "{")):
+                        lines[lineno - 1] = (line[:brace].rstrip() + "; "
+                                             + line[brace:])
+                        code = _join(lines)
+                        changes.append(f"- Line {lineno}: added missing semicolon")
+                    elif line.strip() and not line.rstrip().endswith((";", "{", "}")):
+                        lines[lineno - 1] = line.rstrip() + ";"
+                        code = _join(lines)
+                        changes.append(f"- Line {lineno}: added missing semicolon")
 
-        elif etype == "SpellingError" and lineno:
-            m = re.search(r'`(\w+)` should be `(\w+)`', msg)
+        # ── Division / modulo by zero ─────────────────────────────────────
+        elif etype in ("ArithmeticException", "ZeroDivisionError"):
+            var_m = re.search(r'variable `([A-Za-z_$][\w$]*)`', msg)
+            if var_m:
+                var = var_m.group(1)
+                # Compound: x /= b;  →  x = (b == 0 ? x : x / b);
+                def _compound(m):
+                    target, op = m.group(1), m.group(2)[0]
+                    return f"{target} = ({var} == 0 ? {target} : {target} {op} {var});"
+                code, n = re.subn(
+                    rf'\b([A-Za-z_$][\w$.]*)\s*(/=|%=)\s*\(?\s*{re.escape(var)}\b\s*\)?\s*;',
+                    _compound, code)
+                if n:
+                    changes.append(
+                        f"- Line {lineno}: guarded compound division by `{var}` "
+                        f"against zero")
+                # Binary: a / b  →  (b == 0 ? 0 : a / b)
+                def _guard(m):
+                    left, op = m.group(1), m.group(2)
+                    return f"({var} == 0 ? 0 : {left} {op} {var})"
+                pattern = re.compile(
+                    r'([A-Za-z_$][\w$.]*(?:\s*\([^()]*\))?|\d+(?:\.\d+)?|\([^()]*\))'
+                    r'\s*(/|%)\s*(?:\(\s*' + re.escape(var) + r'\s*\)|'
+                    + re.escape(var) + r'\b)')
+                guarded = 0
+                out = []
+                last = 0
+                for m in pattern.finditer(code):
+                    before = code[max(0, m.start() - 60):m.start()]
+                    if re.search(rf'\b{re.escape(var)}\s*==\s*0\s*\?[^:]*:$',
+                                 before.rstrip()) or \
+                       re.search(rf'\b{re.escape(var)}\s*==\s*0\s*\?', before):
+                        continue  # already guarded
+                    out.append(code[last:m.start()])
+                    out.append(_guard(m))
+                    last = m.end()
+                    guarded += 1
+                if guarded:
+                    out.append(code[last:])
+                    code = "".join(out)
+                    changes.append(
+                        f"- Line {lineno}: added zero-division guard "
+                        f"`{var} == 0 ? 0 : ...`")
+                elif not n:
+                    # Fallback: change the zero assignment itself.
+                    code, n2 = re.subn(
+                        rf'\b({re.escape(var)}\s*=\s*)0+(?![\d.])',
+                        r'\g<1>1 /* FIX: was 0, division by zero */',
+                        code, count=1)
+                    if n2:
+                        changes.append(
+                            f"- Line {lineno}: changed `{var} = 0` to "
+                            f"`{var} = 1` (was used as a divisor)")
+            else:
+                # Literal divisor: a / 0 → a / 1, a %= 0 → a %= 1
+                code, n = re.subn(
+                    r'(/=|%=|/(?![/=])|%(?!=))(\s*\(?\s*)0+(?![\d.])',
+                    r'\g<1>\g<2>1 /* FIX: was division by 0 */', code)
+                if n:
+                    changes.append(
+                        f"- Line {lineno}: replaced literal division by zero "
+                        f"with division by 1")
+
+        # ── Spelling typos ────────────────────────────────────────────────
+        elif etype == "SpellingError":
+            m = re.search(r'`([^`]+)` should be `([^`]+)`', msg)
             if m:
                 wrong, correct = m.group(1), m.group(2)
-                def _fix(ln, w=wrong, c=correct):
-                    return ln.replace(w, c)
-                lines, ch = _fix_line(lines, lineno, _fix)
-                if ch:
-                    changes.append(f"- {ch} — fixed typo `{wrong}` → `{correct}`")
+                if wrong.strip() and wrong.strip() != correct.strip():
+                    code, n = re.subn(r'\b' + re.escape(wrong.strip()) + r'\b',
+                                      correct.strip(), code)
+                    if n:
+                        changes.append(
+                            f"- Line {lineno}: fixed typo `{wrong.strip()}` "
+                            f"→ `{correct.strip()}`")
 
-    return _join(lines), changes
+        # ── Unbalanced delimiters: append missing closers ─────────────────
+        elif etype == "SyntaxError" and "mismatched" in msg.lower():
+            try:
+                from modules.static_analyzer import _strip_java_comments_strings
+                stripped = _strip_java_comments_strings(code)
+            except Exception:
+                stripped = code
+            pairs = {"{": "}", "(": ")", "[": "]"}
+            closers = {v: k for k, v in pairs.items()}
+            stack = []
+            for ch in stripped:
+                if ch in pairs:
+                    stack.append(ch)
+                elif ch in closers and stack and stack[-1] == closers[ch]:
+                    stack.pop()
+            if stack:
+                suffix = "".join(pairs[ch] for ch in reversed(stack))
+                code = code.rstrip() + "\n" + suffix + "\n"
+                changes.append(f"- Added missing closing `{suffix}`")
+
+    return code, changes
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
