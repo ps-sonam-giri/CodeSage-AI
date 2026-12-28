@@ -153,10 +153,11 @@ def _review(prompt_template: str, code: str, filename: str,
         )
     static = analyze(code, filename)
 
-    # For fix tab only: if Python is clean, skip LLM entirely
+    # For fix tab only: if static analysis is clean, skip LLM entirely
+    # (any language — clean code needs no fix, and the Fixer tab should
+    # say so instead of showing a review with no Fixed Code section).
     if skip_llm_if_clean:
-        lang = _language_from_static(static)
-        if lang in _DETERMINISTIC_LANGS and not static.get("has_errors") and not static.get("warnings"):
+        if not static.get("has_errors") and not static.get("warnings"):
             result = (
                 "## Errors Found\nNo errors found.\n\n"
                 "## Fixed Code\nNo fix needed — code is correct.\n\n"

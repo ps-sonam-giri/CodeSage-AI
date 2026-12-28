@@ -344,6 +344,18 @@ def _analyze_python(code: str) -> dict:
         })
         return _build_result("Python", errors, warnings)
 
+    # compile() catches what ast.parse allows: return/break/continue
+    # outside function/loop, yield outside function, etc.
+    try:
+        compile(tree, "<snippet>", "exec")
+    except SyntaxError as e:
+        errors.append({
+            "line": e.lineno,
+            "message": str(e.msg),
+            "type": "SyntaxError",
+        })
+        return _build_result("Python", errors, warnings)
+
     # 2. Walk AST for common issues
     lines = code.splitlines()
 
@@ -381,8 +393,10 @@ def _analyze_python(code: str) -> dict:
             self.defined_names = set()
             self.used_names = []
             self.list_lengths = {}
+            self.dict_keys = {}
             self.func_divisors = {}
             self.can_be_zero = set()
+            self.suppress_div = 0
 
         def visit_FunctionDef(self, node):
             self.defined_names.add(node.name)
@@ -398,6 +412,18 @@ def _analyze_python(code: str) -> dict:
                     self.generic_visit(bin_node)
 
             DivisorFinder().visit(node)
+            # A param guarded inside the function (`if b == 0: return`,
+            # `a/b if b else 0`) is safe at call sites too.
+            for idx in list(div_indices):
+                p = params[idx]
+                for n in ast.walk(node):
+                    if isinstance(n, ast.If) and isinstance(n.test, ast.Compare) \
+                            and isinstance(n.test.left, ast.Name) \
+                            and n.test.left.id == p:
+                        div_indices.discard(idx)
+                    if isinstance(n, ast.IfExp) and isinstance(n.test, ast.Name) \
+                            and n.test.id == p:
+                        div_indices.discard(idx)
             if div_indices:
                 self.func_divisors[node.name] = div_indices
             self.generic_visit(node)
@@ -410,8 +436,15 @@ def _analyze_python(code: str) -> dict:
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     self.defined_names.add(t.id)
-                    if isinstance(node.value, ast.List):
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
                         self.list_lengths[t.id] = len(node.value.elts)
+                    elif isinstance(node.value, ast.Constant) \
+                            and isinstance(node.value.value, str):
+                        self.list_lengths[t.id] = len(node.value.value)
+                    elif isinstance(node.value, ast.Dict):
+                        self.dict_keys[t.id] = {
+                            k.value for k in node.value.keys
+                            if isinstance(k, ast.Constant)}
                     if isinstance(node.value, ast.Constant) and node.value.value == 0:
                         self.can_be_zero.add(t.id)
                     elif isinstance(node.value, ast.Constant):
@@ -423,7 +456,30 @@ def _analyze_python(code: str) -> dict:
                 self.used_names.append((node.id, node.lineno))
             self.generic_visit(node)
 
+        def visit_Try(self, node):
+            catches = any(
+                h.type is None or
+                (isinstance(h.type, ast.Name) and h.type.id in
+                 ("ZeroDivisionError", "ArithmeticError", "Exception")) or
+                (isinstance(h.type, ast.Tuple) and any(
+                    isinstance(e, ast.Name) and e.id in
+                    ("ZeroDivisionError", "ArithmeticError", "Exception")
+                    for e in h.type.elts))
+                for h in node.handlers)
+            if catches:
+                self.suppress_div += 1
+                for child in node.body:
+                    self.visit(child)
+                self.suppress_div -= 1
+                for child in node.handlers + node.orelse + node.finalbody:
+                    self.visit(child)
+            else:
+                self.generic_visit(node)
+
         def visit_BinOp(self, node):
+            if self.suppress_div:
+                self.generic_visit(node)
+                return
             if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if isinstance(node.right, ast.Constant) and node.right.value == 0:
                     errors.append({
@@ -431,7 +487,13 @@ def _analyze_python(code: str) -> dict:
                         "message": "ZeroDivisionError: division by the literal 0",
                         "type": "ZeroDivisionError",
                     })
-                elif isinstance(node.right, ast.Name) and node.right.id in self.can_be_zero and (node.lineno>len(lines) or ('if '+node.right.id+' != 0' not in lines[node.lineno-1] and node.right.id+' != 0' not in lines[node.lineno-1])):
+                elif isinstance(node.right, ast.Name) and node.right.id in self.can_be_zero and not (
+                        node.lineno <= len(lines) and re.search(
+                            rf'\bif\s+{re.escape(node.right.id)}\b|'
+                            rf'\b{re.escape(node.right.id)}\s*!=\s*0|'
+                            rf'\b{re.escape(node.right.id)}\s*==\s*0\s*else|'
+                            rf'\b{re.escape(node.right.id)}\s+and\b',
+                            lines[node.lineno - 1])):
                     errors.append({
                         "line": node.lineno,
                         "message": f"ZeroDivisionError: division by '{node.right.id}' which is assigned 0",
@@ -440,6 +502,46 @@ def _analyze_python(code: str) -> dict:
             self.generic_visit(node)
 
         def visit_Subscript(self, node):
+            # Dict literal / variable with known keys: d['missing']
+            if isinstance(node.slice, ast.Constant) \
+                    and isinstance(node.slice.value, str):
+                keys = None
+                dname = None
+                if isinstance(node.value, ast.Name) \
+                        and node.value.id in self.dict_keys:
+                    keys, dname = self.dict_keys[node.value.id], node.value.id
+                elif isinstance(node.value, ast.Dict):
+                    keys = {k.value for k in node.value.keys
+                            if isinstance(k, ast.Constant)}
+                    dname = "dict"
+                if keys is not None and node.slice.value not in keys:
+                    errors.append({
+                        "line": node.lineno,
+                        "message": f"KeyError: key '{node.slice.value}' not in "
+                                   f"dict '{dname}' (keys: {sorted(map(str, keys))})",
+                        "type": "KeyError"})
+            # Direct literal sequence: [1,2,3][8], 'abc'[9], (1,2)[5]
+            lit_len = None
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                lit_len = len(node.value.elts)
+            elif isinstance(node.value, ast.Constant) \
+                    and isinstance(node.value.value, str):
+                lit_len = len(node.value.value)
+            if lit_len is not None:
+                idx = None
+                if isinstance(node.slice, ast.Constant) \
+                        and isinstance(node.slice.value, int):
+                    idx = node.slice.value
+                elif isinstance(node.slice, ast.UnaryOp) \
+                        and isinstance(node.slice.op, ast.USub) \
+                        and isinstance(node.slice.operand, ast.Constant):
+                    idx = -node.slice.operand.value
+                if idx is not None and (idx >= lit_len or idx < -lit_len):
+                    errors.append({
+                        "line": node.lineno,
+                        "message": f"IndexError: sequence has length {lit_len}, "
+                                   f"index {idx} out of range",
+                        "type": "IndexError"})
             if isinstance(node.value, ast.Name) and node.value.id in self.list_lengths:
                 idx=None
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value,int): idx=node.slice.value
@@ -1029,6 +1131,51 @@ def _java_text_checks(code: str) -> tuple:
     for m in re.finditer(r'System\.out\.print(?:ln)?\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', stripped):
         if m.group(1) not in declared and m.group(1) not in ('true','false','null'):
             errors.append({"line":line_of(m.start()),"message":f"Undefined variable `{m.group(1)}` — cannot find symbol","type":"UndefinedVariable"})
+    # Undefined variable in an expression: int y = missing + 1;
+    _java_kw = {'true', 'false', 'null', 'new', 'this', 'super', 'return'}
+    for m in re.finditer(r'=\s*([A-Za-z_$][\w$]*)\s*[-+*/%<>=]', stripped):
+        if m.group(1) not in declared and m.group(1) not in _java_kw:
+            errors.append({"line": line_of(m.start()),
+                           "message": f"Undefined variable `{m.group(1)}` — cannot find symbol",
+                           "type": "UndefinedVariable"})
+    # Undefined bare method call: foo();
+    _methods = set(re.findall(
+        r'\b(?:void|int|long|double|float|boolean|char|String)\s+'
+        r'([A-Za-z_$][\w$]*)\s*\(', stripped))
+    for m in re.finditer(r'(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(\s*\)\s*;', stripped):
+        if m.group(1) not in _methods and m.group(1) not in _java_kw \
+                and m.group(1) not in ('if', 'for', 'while', 'switch', 'catch'):
+            errors.append({"line": line_of(m.start()),
+                           "message": f"Undefined method `{m.group(1)}` — cannot find symbol",
+                           "type": "UndefinedMethod"})
+    # Type mismatch: int x = "hi";  String s = 5;  boolean b = 1;
+    for m in re.finditer(
+            r'\b(int|long|short|byte|double|float|boolean|String|char)\s+'
+            r'([A-Za-z_$][\w$]*)\s*=\s*("[^"]*"|\d+(?:\.\d+)?|true|false)\s*;', code):
+        typ, name, val = m.groups()
+        actual = ('String' if val.startswith('"') else
+                  'boolean' if val in ('true', 'false') else
+                  'double' if '.' in val else 'int')
+        ok = (actual == typ or (typ in ('long', 'double', 'float')
+                                and actual == 'int')
+              or (typ == 'float' and actual == 'double'))
+        if not ok:
+            errors.append({"line": line_of(m.start()),
+                           "message": f"Type mismatch: `{typ} {name}` cannot be "
+                                      f"assigned {actual} value {val}",
+                           "type": "TypeMismatch"})
+    # Array index out of range: int[] x = {1,2}; x[5]
+    for m in re.finditer(
+            r'\b\w+\s*\[\s*\]\s*([A-Za-z_$][\w$]*)\s*=\s*\{([^}]*)\}', stripped):
+        length = len([e for e in m.group(2).split(',') if e.strip()])
+        for u in re.finditer(rf'\b{re.escape(m.group(1))}\s*\[\s*(-?\d+)\s*\]',
+                             stripped):
+            idx = int(u.group(1))
+            if idx >= length or idx < 0:
+                errors.append({"line": line_of(u.start()),
+                               "message": f"ArrayIndexOutOfBounds: `{m.group(1)}` "
+                                          f"has length {length}, index {idx}",
+                               "type": "IndexError"})
     # ── Common Java typos (on stripped code: not inside strings) ─────────
     java_typos = {
         "Sytem": "System", "Sytsem": "System",
@@ -1093,15 +1240,67 @@ def _analyze_js(code: str, ext: str) -> dict:
                     "type": "SpellingError",
                 })
 
-    # Undefined bare identifier in console.log(...)
-    declared=set(re.findall(r'\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)', code))
+    # Bracket balance
+    bracket_count = code.count("[") - code.count("]")
+    if bracket_count != 0:
+        errors.append({
+            "line": None,
+            "message": f"Mismatched brackets: {abs(bracket_count)} "
+                       f"{'extra opening' if bracket_count > 0 else 'extra closing'} bracket(s)",
+            "type": "SyntaxError",
+        })
+    # Declared names: declarations, destructuring, params (incl. arrow)
+    declared=set(re.findall(r'\b(?:const|let|var|function|class|cosnt|conts|fucntion|funciton)\s+([A-Za-z_$][\w$]*)', code))
+    for m in re.finditer(r'\b(?:const|let|var)\s*\{([^}]*)\}', code):
+        for part in m.group(1).split(','):
+            nm=re.search(r'([A-Za-z_$][\w$]*)\s*$', part.strip())
+            if nm: declared.add(nm.group(1))
+    for m in re.finditer(r'\b(?:const|let|var)\s*\[([^\]]*)\]', code):
+        for part in m.group(1).split(','):
+            nm=re.match(r'\s*([A-Za-z_$][\w$]*)', part)
+            if nm: declared.add(nm.group(1))
     for m in re.finditer(r'function\s*\w*\s*\(([^)]*)\)', code):
         for part in m.group(1).split(','):
             nm=re.match(r'\s*([A-Za-z_$][\w$]*)',part)
             if nm: declared.add(nm.group(1))
+    for m in re.finditer(r'\(([^()]*)\)\s*=>', code):
+        for part in m.group(1).split(','):
+            nm=re.match(r'\s*([A-Za-z_$][\w$]*)',part)
+            if nm: declared.add(nm.group(1))
+    for m in re.finditer(r'(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>', code):
+        declared.add(m.group(1))
+    _js_builtins={'true','false','null','undefined','NaN','Infinity','console',
+                  'Math','JSON','Object','Array','String','Number','Boolean',
+                  'parseInt','parseFloat','require','module','exports','process'}
+    _undef_seen=set()
+    def _undef(name,pos):
+        if name not in declared and name not in _js_builtins \
+                and name not in _undef_seen:
+            _undef_seen.add(name)
+            errors.append({"line":code.count(chr(10),0,pos)+1,
+                           "message":f"ReferenceError: `{name}` is not defined",
+                           "type":"UndefinedVariable"})
     for m in re.finditer(r'console\.log\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', code):
-        if m.group(1) not in declared and m.group(1) not in ('true','false','null','undefined','NaN'):
-            errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"ReferenceError: `{m.group(1)}` is not defined","type":"UndefinedVariable"})
+        _undef(m.group(1), m.start())
+    # Undefined in expression: let y = missing + 1;
+    for m in re.finditer(r'=\s*([A-Za-z_$][\w$]*)\s*[-+*/%<>=]', code):
+        _undef(m.group(1), m.start())
+    # Undefined bare call: foo();
+    for m in re.finditer(r'(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(', code):
+        if m.group(1) not in ('if','for','while','switch','catch','function',
+                              'return','typeof','new'):
+            _undef(m.group(1), m.start())
+    # const reassignment
+    for name in re.findall(r'\bconst\s+([A-Za-z_$][\w$]*)', code):
+        for m in re.finditer(rf'(?<![\w$.]){re.escape(name)}\s*=(?!=)', code):
+            # skip the declaration itself
+            if re.search(rf'\b(?:const|let|var)\s+{re.escape(name)}\s*$',
+                         code[:m.start()+len(name)]):
+                continue
+            errors.append({"line":code.count(chr(10),0,m.start())+1,
+                           "message":f"TypeError: Assignment to constant variable `{name}`",
+                           "type":"ConstReassign"})
+            break
     # TypeScript literal type mismatch
     if ext=='.ts':
         for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(number|string|boolean)\s*=\s*('[^']*'|\"[^\"]*\"|\d+(?:\.\d+)?|true|false)", code):
@@ -1109,6 +1308,44 @@ def _analyze_js(code: str, ext: str) -> dict:
             actual='string' if val[0] in '\'"' else 'boolean' if val in ('true','false') else 'number'
             if actual!=typ:
                 errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"TypeError: Type '{actual}' is not assignable to type '{typ}' for `{m.group(1)}`","type":"TypeError"})
+        # Array element mismatch: number[] = ['x'], string[] = [1]
+        for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*(number|string|boolean)\[\]\s*=\s*\[([^\]]*)\]", code):
+            typ, elems = m.group(2), m.group(3)
+            for el in elems.split(','):
+                el = el.strip()
+                if not el:
+                    continue
+                actual = ('string' if el[0] in '\'"' else
+                          'boolean' if el in ('true', 'false') else
+                          'number' if re.fullmatch(r'-?\d+(?:\.\d+)?', el) else None)
+                if actual and actual != typ:
+                    errors.append({"line":code.count(chr(10),0,m.start())+1,
+                                   "message":f"TypeError: Type '{actual}' is not assignable to type '{typ}' in array `{m.group(1)}`",
+                                   "type":"TypeError"})
+                    break
+        # Function argument mismatch: add('x', 2) for (a: number, b: number)
+        funcs = {}
+        for m in re.finditer(r'function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)', code):
+            params = []
+            for part in m.group(2).split(','):
+                pm = re.match(r'\s*[A-Za-z_$][\w$]*\s*:\s*(number|string|boolean)', part)
+                params.append(pm.group(1) if pm else None)
+            funcs[m.group(1)] = params
+        for fname, params in funcs.items():
+            for m in re.finditer(rf'(?<![\w$.]){re.escape(fname)}\s*\(([^()]*)\)', code):
+                if code[max(0, m.start()-9):m.start()].rstrip().endswith('function'):
+                    continue
+                args = [a.strip() for a in m.group(1).split(',') if a.strip()]
+                for arg, typ in zip(args, params):
+                    if not typ:
+                        continue
+                    actual = ('string' if arg[:1] in '\'"' else
+                              'boolean' if arg in ('true', 'false') else
+                              'number' if re.fullmatch(r'-?\d+(?:\.\d+)?', arg) else None)
+                    if actual and actual != typ:
+                        errors.append({"line":code.count(chr(10),0,m.start())+1,
+                                       "message":f"TypeError: Argument of type '{actual}' is not assignable to parameter of type '{typ}' in call to `{fname}`",
+                                       "type":"TypeError"})
     return _build_result(lang, errors, warnings)
 
 
@@ -1362,6 +1599,53 @@ def _analyze_c(code: str, ext: str) -> dict:
         for m in re.finditer(r'(?:std::)?cout\s*<<\s*([A-Za-z_]\w*)\s*(?:;|<<)',code):
             if m.group(1) not in decl and m.group(1) not in ('endl','std'):
                 errors.append({"line":code.count(chr(10),0,m.start())+1,"message":f"Undefined variable `{m.group(1)}`","type":"UndefinedVariable"})
+        # Undefined in expression: int y = missing + 1;
+        for m in re.finditer(r'=\s*([A-Za-z_]\w*)\s*[-+*/%<>=]', code):
+            if m.group(1) not in decl and m.group(1) not in (
+                    'true', 'false', 'NULL', 'nullptr', 'sizeof', 'new'):
+                if not any(m.group(1) in e.get('message', '')
+                           and e.get('type') == 'UndefinedVariable'
+                           for e in errors):
+                    errors.append({"line":code.count(chr(10),0,m.start())+1,
+                                   "message":f"Undefined variable `{m.group(1)}`",
+                                   "type":"UndefinedVariable"})
+        # Type mismatch: int x = "hi";
+        for m in re.finditer(
+                r'\b(int|long|short|float|double|char|bool)\s+(\w+)\s*=\s*'
+                r'("[^"]*"|\d+(?:\.\d+)?|true|false)\s*;', code):
+            typ, name, val = m.groups()
+            actual = ('string' if val.startswith('"') else
+                      'bool' if val in ('true', 'false') else
+                      'double' if '.' in val else 'int')
+            ok = (actual == typ or (typ in ('long', 'double', 'float')
+                                    and actual == 'int')
+                  or (typ == 'bool' and actual == 'int'))
+            if not ok:
+                errors.append({"line":code.count(chr(10),0,m.start())+1,
+                               "message":f"Type mismatch: `{typ} {name}` cannot be assigned {actual} value {val}",
+                               "type":"TypeMismatch"})
+        # Array index out of range: int x[2] = {1,2}; x[5]
+        for m in re.finditer(r'\b\w+\s+(\w+)\s*\[\s*(\d+)\s*\]', code):
+            length = int(m.group(2))
+            for u in re.finditer(rf'\b{re.escape(m.group(1))}\s*\[\s*(-?\d+)\s*\]',
+                                 code[m.end():]):
+                idx = int(u.group(1))
+                if idx >= length or idx < 0:
+                    errors.append({"line":code.count(chr(10),0,m.end()+u.start())+1,
+                                   "message":f"Array index out of bounds: `{m.group(1)}` has length {length}, index {idx}",
+                                   "type":"IndexError"})
+        # C++: cout without std:: and without using namespace std;
+        if ext == ".cpp" and 'using namespace std' not in code:
+            for m in re.finditer(r'(?<![\w:])cout\s*<<', code):
+                errors.append({"line":code.count(chr(10),0,m.start())+1,
+                               "message":"`cout` used without `std::` or `using namespace std;`",
+                               "type":"MissingStd"})
+                break
+        # C++ typo: std::cuot
+        for m in re.finditer(r'\bcuot\b', code):
+            errors.append({"line":code.count(chr(10),0,m.start())+1,
+                           "message":"Spelling error: `cuot` should be `cout`",
+                           "type":"SpellingError"})
     return _build_result(lang, errors, warnings)
 
 
