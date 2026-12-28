@@ -236,6 +236,24 @@ def _apply_python_fixes(lines: list, errors: list, warns: list) -> tuple[list, l
             if ch:
                 lines = new_lines
                 changes.append(f"- {ch} — replaced literal division by zero")
+            else:
+                # Call-site: func(..., 0) where a parameter is the divisor.
+                # Add a guard inside the function definition.
+                m = re.search(r"Function '(\w+)' is called with", msg)
+                if m and not any("FIX: guard against division by zero" in l for l in lines):
+                    fname = m.group(1)
+                    for i, ln in enumerate(lines):
+                        dm = re.match(rf'^(\s*)def\s+{fname}\s*\(([^)]*)\)\s*:', ln)
+                        if dm:
+                            params = [x.strip().split('=')[0].strip() for x in dm.group(2).split(',') if x.strip()]
+                            if len(params) >= 2:
+                                divisor = params[-1]
+                                indent = dm.group(1) + "    "
+                                guard = [f"{indent}if {divisor} == 0:  # FIX: guard against division by zero",
+                                         f"{indent}    return None"]
+                                lines = lines[:i+1] + guard + lines[i+1:]
+                                changes.append(f"- Line {i+1}: added zero-division guard for `{divisor}` in `{fname}`")
+                            break
 
     # ── Unused imports ────────────────────────────────────────────────────────
     unused_lines = set()
